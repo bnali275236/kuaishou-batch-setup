@@ -1,9 +1,20 @@
-import { Tag, Tooltip } from 'antd';
+import { Space, Switch, Tag, Tooltip } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import type { HierRow } from './useHierarchy';
+import { hierRowKey, type HierRow } from './useHierarchy';
 
 /* 账户明细表切到「广告组 / 创意」时的列定义。
- * 与账户表保持同一套指标口径（同源 /api/report/level），只是多了账户/计划/组归属列。 */
+ * 与账户表保持同一套指标口径（同源 /api/report/level），只是多了账户/计划/组归属列。
+ * 状态列带启停开关（单行）——批量启停在表上方工具条，按勾选行操作。 */
+
+export interface HierColumnOpts {
+  onOpenAccount: (id: string) => void;
+  /** 单行启停开关回调 */
+  onToggleStatus?: (row: HierRow, action: 'RUN' | 'PAUSE') => void;
+  /** 正在启停中的行 key（开关转圈禁用） */
+  statusBusy?: Set<string>;
+  /** 代投白名单账户：只读，禁用开关 */
+  readOnlySet?: Set<string>;
+}
 
 const fmtMoney = (n: number) => n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtInt = (n: number) => Math.round(n).toLocaleString('zh-CN');
@@ -60,11 +71,30 @@ function nameCell(name: string | null, id: string | null, opts?: { bold?: boolea
   );
 }
 
-function statusCell(row: HierRow) {
-  const deleted = row.putStatus === 3;
-  const running = row.putStatus === 1;
-  const color = deleted ? '#A32D2D' : running ? '#0F6E56' : '#B27B18';
-  return <span style={{ fontSize: 12, color }}>{row.putStatusText}</span>;
+const STATUS_COLOR: Record<number, string> = { 1: '#0F6E56', 2: '#B27B18', 3: '#A32D2D' };
+
+/** 状态 + 启停开关。删除/未知状态（结构列表没返回的兜底行）只展示文字，不给开关 */
+function statusCell(row: HierRow, opts?: HierColumnOpts) {
+  const text = <span style={{ fontSize: 12, color: STATUS_COLOR[row.putStatus] ?? '#888780' }}>{row.putStatusText}</span>;
+  const canToggle =
+    !!opts?.onToggleStatus && (row.putStatus === 1 || row.putStatus === 2);
+  if (!canToggle) return text;
+  const readOnly = opts?.readOnlySet?.has(row.advertiserId) ?? false;
+  const busy = opts?.statusBusy?.has(hierRowKey(row)) ?? false;
+  return (
+    <Space size={6}>
+      <Tooltip title={readOnly ? '代投账户为只读，不能调整投放状态' : row.putStatus === 1 ? '点击暂停投放' : '点击开启投放'}>
+        <Switch
+          size="small"
+          checked={row.putStatus === 1}
+          disabled={readOnly || busy}
+          loading={busy}
+          onChange={(v) => opts?.onToggleStatus?.(row, v ? 'RUN' : 'PAUSE')}
+        />
+      </Tooltip>
+      {text}
+    </Space>
+  );
 }
 
 const metricColumns = (opts: { withBudget: boolean; withBid: boolean }): ColumnsType<HierRow> => [
@@ -192,8 +222,9 @@ const metricColumns = (opts: { withBudget: boolean; withBid: boolean }): Columns
     : []),
 ];
 
-/** 广告组明细：账户 / 计划 / 组 / 状态 / 指标 / 预算 / 出价 */
-export function buildUnitColumns(onOpenAccount: (id: string) => void): ColumnsType<HierRow> {
+/** 广告组明细：账户 / 计划 / 组 / 状态(含开关) / 指标 / 预算 / 出价 */
+export function buildUnitColumns(opts: HierColumnOpts): ColumnsType<HierRow> {
+  const { onOpenAccount } = opts;
   return [
     {
       title: '广告账户',
@@ -214,7 +245,7 @@ export function buildUnitColumns(onOpenAccount: (id: string) => void): ColumnsTy
       width: 220,
       render: (_, r) => nameCell(r.unitName, r.unitId, { bold: true, tip: r.unitName ?? undefined }),
     },
-    { title: '状态', key: 'status', dataIndex: 'putStatusText', width: 90, render: (_, r) => statusCell(r) },
+    { title: '状态', key: 'status', dataIndex: 'putStatusText', width: 110, render: (_, r) => statusCell(r, opts) },
     ...metricColumns({ withBudget: true, withBid: true }),
     {
       title: '操作',
@@ -230,8 +261,9 @@ export function buildUnitColumns(onOpenAccount: (id: string) => void): ColumnsTy
   ];
 }
 
-/** 创意明细：账户 / 计划 / 组 / 创意 / 状态 / 指标 */
-export function buildCreativeColumns(onOpenAccount: (id: string) => void): ColumnsType<HierRow> {
+/** 创意明细：账户 / 计划 / 组 / 创意 / 状态(含开关) / 指标 */
+export function buildCreativeColumns(opts: HierColumnOpts): ColumnsType<HierRow> {
+  const { onOpenAccount } = opts;
   return [
     {
       title: '广告账户',
@@ -258,7 +290,7 @@ export function buildCreativeColumns(onOpenAccount: (id: string) => void): Colum
       width: 280,
       render: (_, r) => nameCell(r.creativeName, r.creativeId, { bold: true, tip: r.creativeName ?? undefined }),
     },
-    { title: '状态', key: 'status', dataIndex: 'putStatusText', width: 90, render: (_, r) => statusCell(r) },
+    { title: '状态', key: 'status', dataIndex: 'putStatusText', width: 110, render: (_, r) => statusCell(r, opts) },
     ...metricColumns({ withBudget: false, withBid: false }),
     {
       title: '操作',

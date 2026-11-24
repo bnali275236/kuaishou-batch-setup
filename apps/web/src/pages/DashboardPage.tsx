@@ -6,7 +6,7 @@ import {
   ThunderboltOutlined,
   UpOutlined,
 } from '@ant-design/icons';
-import { Alert, App, Button, Card, DatePicker, Empty, Input, Segmented, Select, Space, Table, Tooltip, Typography } from 'antd';
+import { Alert, App, Button, Card, DatePicker, Empty, Input, Segmented, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs, { Dayjs } from 'dayjs';
 import ReactECharts from 'echarts-for-react';
@@ -16,8 +16,8 @@ import type { AccountSummary } from '@wkbd/shared';
 import { useBoardTable } from '../components/BoardTable';
 import { quickPresets } from '../components/QuickRanges';
 import { AccountDrawer } from './dashboard/AccountDrawer';
-import { buildCreativeColumns, buildUnitColumns } from './dashboard/hierColumns';
-import { hierRowMatches, useHierarchy, type DetailLevel, type HierRow } from './dashboard/useHierarchy';
+import { buildCreativeColumns, buildUnitColumns, type HierColumnOpts } from './dashboard/hierColumns';
+import { hierRowKey, hierRowMatches, useHierarchy, type DetailLevel, type HierRow } from './dashboard/useHierarchy';
 
 interface OverviewTotals {
   charge: number;
@@ -403,7 +403,7 @@ function writeCache(key: string, entry: CacheEntry): void {
 }
 
 export default function DashboardPage() {
-  const { modal } = App.useApp();
+  const { modal, message } = App.useApp();
 
   const { data: meta, reload: metaReload } = useQuerySilent<ReportMeta>('/api/report/meta');
   const { data: accounts } = useQuerySilent<AccountSummary[]>('/api/oauth/accounts');
@@ -414,6 +414,12 @@ export default function DashboardPage() {
       (accounts ?? []).filter(
         (a) => a.status === 'ACTIVE' && (a.grantStatus === 'ACTIVE' || a.grantStatus === 'REFRESHING'),
       ),
+    [accounts],
+  );
+
+  /** 代投白名单（只读）账户集合：下钻抽屉与组/创意表里隐藏全部调整操作 */
+  const readOnlySet = useMemo(
+    () => new Set((accounts ?? []).filter((a) => a.readOnly).map((a) => a.advertiserId)),
     [accounts],
   );
 
@@ -433,6 +439,12 @@ export default function DashboardPage() {
   const [chartCollapsed, setChartCollapsed] = useState(false);
   /** 明细表展示层级：账户（默认）/ 广告组 / 创意 —— 后两者直接平铺所有账户的组、创意 */
   const [detailLevel, setDetailLevel] = useState<DetailLevel>(readDetailLevel);
+  /** 广告组勾选（key = advertiserId-unitId）：批量启停用；且创意视图按它层层过滤 */
+  const [selUnits, setSelUnits] = useState<string[]>([]);
+  /** 创意勾选（key = advertiserId-creativeId）：仅批量启停用 */
+  const [selCreatives, setSelCreatives] = useState<string[]>([]);
+  /** 正在启停中的行 key：开关转圈 + 批量按钮 loading */
+  const [statusBusy, setStatusBusy] = useState<Set<string>>(new Set());
 
   // 默认全选可用账户
   const effectiveSelection = selected.length > 0 ? selected : usable.map((a) => a.advertiserId);
@@ -552,9 +564,27 @@ export default function DashboardPage() {
     startDate: hierStart,
     endDate: hierEnd,
   });
-  const hierRows = useMemo(
+  /** 广告组视图数据：仅按关键字过滤 */
+  const unitRows = useMemo(
     () => (keywordTrim ? hier.rows.filter((r) => hierRowMatches(r, keywordTrim)) : hier.rows),
     [hier.rows, keywordTrim],
+  );
+  /** 创意视图数据：关键字过滤 + 按「选中的广告组」层层过滤（层层嵌套） */
+  const selUnitSet = useMemo(() => new Set(selUnits), [selUnits]);
+  const creativeRows = useMemo(() => {
+    let rows = hier.rows;
+    if (selUnitSet.size > 0) {
+      rows = rows.filter((r) => r.unitId != null && selUnitSet.has(`${r.advertiserId}-${r.unitId}`));
+    }
+    if (keywordTrim) rows = rows.filter((r) => hierRowMatches(r, keywordTrim));
+    return rows;
+  }, [hier.rows, selUnitSet, keywordTrim]);
+  /** 勾选行对应的实际数据（批量启停的目标；关键字过滤后勾选仍在，但不匹配的行不参与操作） */
+  const selCreativeSet = useMemo(() => new Set(selCreatives), [selCreatives]);
+  const selUnitRows = useMemo(() => unitRows.filter((r) => selUnitSet.has(hierRowKey(r))), [unitRows, selUnitSet]);
+  const selCreativeRows = useMemo(
+    () => creativeRows.filter((r) => selCreativeSet.has(hierRowKey(r))),
+    [creativeRows, selCreativeSet],
   );
   /** 层级表里一条都没返回的账户：全自动投放（UAX）账户平台不下发组/创意列表，只能看账户级数据 */
   const hierEmptyAccounts = useMemo(() => {
@@ -562,6 +592,57 @@ export default function DashboardPage() {
     const has = new Set(hier.rows.map((r) => r.advertiserId));
     return hierAccounts.filter((a) => !has.has(a.advertiserId));
   }, [hier.loading, hier.rows, hierAccounts]);
+
+  /** 组/创意启停（单行开关与批量勾选共用）：按账户分组调 /api/manage/status，成功后本地回写 */
+  const setHierStatus = useCallback(
+    async (targets: HierRow[], action: 'RUN' | 'PAUSE') => {
+      const level: 'unit' | 'creative' = detailLevel === 'unit' ? 'unit' : 'creative';
+      const byAcct = new Map<string, string[]>();
+      const keys = new Set<string>();
+      for (const r of targets) {
+        const id = level === 'unit' ? r.unitId : r.creativeId;
+        if (!id || r.putStatus !== 1 && r.putStatus !== 2) continue; // 删除/未知状态的兜底行不可操作
+        if (readOnlySet.has(r.advertiserId)) continue;
+        keys.add(hierRowKey(r));
+        const arr = byAcct.get(r.advertiserId);
+        if (arr) arr.push(id);
+        else byAcct.set(r.advertiserId, [id]);
+      }
+      if (keys.size === 0) {
+        message.warning('所选条目没有可调整投放状态的（只读账户 / 已删除 / 结构未返回）');
+        return;
+      }
+      setStatusBusy((prev) => new Set([...prev, ...keys]));
+      const fails: string[] = [];
+      for (const [advertiserId, ids] of byAcct) {
+        try {
+          const r = await api.post<{ succeeded: string[]; errors: unknown[] }>('/api/manage/status', {
+            advertiserId,
+            level,
+            ids,
+            action,
+          });
+          if (r.errors?.length > 0) fails.push(`${advertiserId}：${JSON.stringify(r.errors).slice(0, 200)}`);
+        } catch (err) {
+          fails.push(`${advertiserId}：${explainError(err)}`);
+        }
+      }
+      if (fails.length === 0) {
+        message.success(`${action === 'RUN' ? '已开启投放' : '已暂停'} ${keys.size} 项`);
+      } else {
+        modal.warning({ title: '平台返回部分失败', content: fails.join('\n').slice(0, 600) });
+      }
+      // 无论部分失败与否，先按预期回写本地；失败条目下次刷新结构会纠正
+      hier.patchStatus(keys, action === 'RUN' ? 1 : 2);
+      setStatusBusy((prev) => {
+        const next = new Set(prev);
+        for (const k of keys) next.delete(k);
+        return next;
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [detailLevel, readOnlySet],
+  );
 
   /**
    * 图表数据源：单日 = 小时行（HH:00 横坐标）；多天 = overview.daily（MM-DD 横坐标），始终有图。
@@ -814,13 +895,22 @@ export default function DashboardPage() {
   });
 
   /* 组 / 创意明细表各自一套列配置（列宽、显隐、导出都独立持久化） */
-  const unitColumns = useMemo(() => buildUnitColumns(setDrill), []);
-  const creativeColumns = useMemo(() => buildCreativeColumns(setDrill), []);
+  const hierColumnOpts = useMemo<HierColumnOpts>(
+    () => ({
+      onOpenAccount: setDrill,
+      onToggleStatus: (row, action) => void setHierStatus([row], action),
+      statusBusy,
+      readOnlySet,
+    }),
+    [statusBusy, readOnlySet],
+  );
+  const unitColumns = useMemo(() => buildUnitColumns(hierColumnOpts), [hierColumnOpts]);
+  const creativeColumns = useMemo(() => buildCreativeColumns(hierColumnOpts), [hierColumnOpts]);
   const unitBoard = useBoardTable<HierRow>({
     storageKey: 'dashboard-units',
     columns: unitColumns,
     exportFileName: `广告组明细_${hierStart}_${hierEnd}`,
-    exportRows: () => hierRows as unknown as Array<Record<string, unknown>>,
+    exportRows: () => unitRows as unknown as Array<Record<string, unknown>>,
     exportValueOf: {
       account: (row) => {
         const r = row as unknown as HierRow;
@@ -840,7 +930,7 @@ export default function DashboardPage() {
     storageKey: 'dashboard-creatives',
     columns: creativeColumns,
     exportFileName: `创意明细_${hierStart}_${hierEnd}`,
-    exportRows: () => hierRows as unknown as Array<Record<string, unknown>>,
+    exportRows: () => creativeRows as unknown as Array<Record<string, unknown>>,
     exportValueOf: {
       account: (row) => {
         const r = row as unknown as HierRow;
@@ -861,11 +951,33 @@ export default function DashboardPage() {
     },
   });
 
-  /** 代投白名单（只读）账户集合：下钻抽屉里隐藏全部调整操作 */
-  const readOnlySet = useMemo(
-    () => new Set((accounts ?? []).filter((a) => a.readOnly).map((a) => a.advertiserId)),
-    [accounts],
-  );
+  /* 组/创意表勾选列（一键全选 / 单选），配合表上方批量启停工具条 */
+  const unitRowSelection = {
+    selectedRowKeys: selUnits,
+    onChange: (keys: React.Key[]) => setSelUnits(keys.map(String)),
+    getCheckboxProps: (r: HierRow) => ({ disabled: !r.unitId }),
+    columnWidth: 36,
+    fixed: true as const,
+  };
+  const creativeRowSelection = {
+    selectedRowKeys: selCreatives,
+    onChange: (keys: React.Key[]) => setSelCreatives(keys.map(String)),
+    getCheckboxProps: (r: HierRow) => ({ disabled: !r.creativeId }),
+    columnWidth: 36,
+    fixed: true as const,
+  };
+
+  /** 账户表勾选列：与顶部账户下拉同源（selected，空=全部）。
+   * 选了几个账户，汇总/走势/组/创意明细就只算这几个账户 —— 层层嵌套的源头。 */
+  const accountRowSelection = {
+    selectedRowKeys: selected.length > 0 ? selected : filteredAccounts.map((a) => a.advertiserId),
+    onChange: (keys: React.Key[]) => {
+      setSelected(keys.map(String));
+      if (keys.length === 0) message.info('未勾选任何账户时默认查看全部账户');
+    },
+    columnWidth: 36,
+    fixed: true as const,
+  };
 
   const noAccounts = usable.length === 0;
   const cache = result ? readCache()[paramKey] : undefined;
@@ -1094,8 +1206,8 @@ export default function DashboardPage() {
                       keywordTrim ? `${filteredAccounts.length} / ${result.accounts.length}` : result.accounts.length
                     } 个）`
                   : detailLevel === 'unit'
-                    ? `广告组明细（${hierRows.length} 个组 · ${hierAccounts.length} 个账户）`
-                    : `创意明细（${hierRows.length} 个创意 · ${hierAccounts.length} 个账户）`}
+                    ? `广告组明细（${unitRows.length} 个组 · ${hierAccounts.length} 个账户）`
+                    : `创意明细（${creativeRows.length} 个创意 · ${hierAccounts.length} 个账户）`}
                 <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
                   {' '}
                   {detailLevel === 'account'
@@ -1154,9 +1266,10 @@ export default function DashboardPage() {
                 size="small"
                 columns={board.columns}
                 components={board.tableComponents}
+                rowSelection={accountRowSelection}
                 dataSource={filteredAccounts}
                 pagination={false}
-                scroll={{ x: 1560 }}
+                scroll={{ x: 1600 }}
                 locale={{
                   emptyText: keywordTrim ? (
                     <Empty
@@ -1216,15 +1329,80 @@ export default function DashboardPage() {
                     （全自动投放账户的结构由平台托管，接口不下发层级列表，只能看账户级数据）
                   </Typography.Text>
                 )}
+                {/* 批量启停工具条：有勾选时出现 */}
+                {detailLevel === 'unit'
+                  ? selUnits.length > 0 && (
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+                        <Typography.Text style={{ fontSize: 12 }}>已选 {selUnits.length} 个广告组</Typography.Text>
+                        <Button
+                          size="small"
+                          type="primary"
+                          disabled={selUnitRows.length === 0}
+                          loading={selUnitRows.some((r) => statusBusy.has(hierRowKey(r)))}
+                          onClick={() => void setHierStatus(selUnitRows, 'RUN')}
+                        >
+                          批量开启
+                        </Button>
+                        <Button
+                          size="small"
+                          disabled={selUnitRows.length === 0}
+                          loading={selUnitRows.some((r) => statusBusy.has(hierRowKey(r)))}
+                          onClick={() => void setHierStatus(selUnitRows, 'PAUSE')}
+                        >
+                          批量暂停
+                        </Button>
+                        <Button size="small" type="text" onClick={() => setSelUnits([])}>
+                          取消选择
+                        </Button>
+                      </div>
+                    )
+                  : selCreatives.length > 0 && (
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+                        <Typography.Text style={{ fontSize: 12 }}>已选 {selCreatives.length} 个创意</Typography.Text>
+                        <Button
+                          size="small"
+                          type="primary"
+                          disabled={selCreativeRows.length === 0}
+                          loading={selCreativeRows.some((r) => statusBusy.has(hierRowKey(r)))}
+                          onClick={() => void setHierStatus(selCreativeRows, 'RUN')}
+                        >
+                          批量开启
+                        </Button>
+                        <Button
+                          size="small"
+                          disabled={selCreativeRows.length === 0}
+                          loading={selCreativeRows.some((r) => statusBusy.has(hierRowKey(r)))}
+                          onClick={() => void setHierStatus(selCreativeRows, 'PAUSE')}
+                        >
+                          批量暂停
+                        </Button>
+                        <Button size="small" type="text" onClick={() => setSelCreatives([])}>
+                          取消选择
+                        </Button>
+                      </div>
+                    )}
+                {/* 层层嵌套提示：创意视图被「选中的广告组」过滤 */}
+                {detailLevel === 'creative' && selUnits.length > 0 && (
+                  <div style={{ marginBottom: 8 }}>
+                    <Tag
+                      closable
+                      onClose={() => setSelUnits([])}
+                      style={{ fontSize: 12 }}
+                    >
+                      已按选中的 {selUnits.length} 个广告组过滤（含下级创意）
+                    </Tag>
+                  </div>
+                )}
                 <Table<HierRow>
                   rowKey={(r) => `${r.advertiserId}-${r.creativeId ?? r.unitId}`}
                   size="small"
                   columns={detailLevel === 'unit' ? unitBoard.columns : creativeBoard.columns}
                   components={detailLevel === 'unit' ? unitBoard.tableComponents : creativeBoard.tableComponents}
-                  dataSource={hierRows}
+                  rowSelection={detailLevel === 'unit' ? unitRowSelection : creativeRowSelection}
+                  dataSource={detailLevel === 'unit' ? unitRows : creativeRows}
                   loading={hier.loading && hier.rows.length === 0}
                   pagination={{ pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
-                  scroll={{ x: detailLevel === 'unit' ? 1760 : 1640 }}
+                  scroll={{ x: detailLevel === 'unit' ? 1800 : 1680 }}
                   locale={{
                     emptyText: hier.loading ? (
                       <span style={{ fontSize: 12 }}>正在拉取层级数据…</span>
@@ -1243,7 +1421,8 @@ export default function DashboardPage() {
                     <span style={{ fontSize: 12, color: '#888780' }}>
                       数据获取时间：
                       {hier.savedAt ? dayjs(hier.savedAt).format('YYYY-MM-DD HH:mm:ss') : '—'}
-                      {keywordTrim && ` · 已按关键字筛出 ${hierRows.length} 条`}
+                      {keywordTrim && ` · 已按关键字筛出 ${(detailLevel === 'unit' ? unitRows : creativeRows).length} 条`}
+                      {detailLevel === 'creative' && selUnits.length > 0 && ` · 已按选中广告组过滤`}
                       {hier.rows.length > 0 && !hier.loading && ' · 结构数据 5 分钟内复用，指标按区间重新拉取'}
                     </span>
                   )}

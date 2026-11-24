@@ -381,6 +381,12 @@ export function useHierarchy(params: {
   const accountKey = params.accounts.map((a) => a.advertiserId).join(',');
   const cacheKey = `${level}|${accountKey}|${startDate}|${endDate}`;
 
+  /** patchStatus 写缓存时要用最新 key / failures，用 ref 兜住 */
+  const cacheKeyRef = useRef(cacheKey);
+  cacheKeyRef.current = cacheKey;
+  const failuresRef = useRef<HierFailure[]>([]);
+  failuresRef.current = failures;
+
   useEffect(
     () => () => {
       aliveRef.current = false;
@@ -444,10 +450,32 @@ export function useHierarchy(params: {
     setTick((v) => v + 1);
   }, []);
 
-  return { rows, savedAt, failures, loading, progress, reload };
+  /** 启停开关成功后的本地回写：更新行状态 + 同步 localStorage 缓存（不重拉全量） */
+  const patchStatus = useCallback(
+    (ids: Set<string>, putStatus: number) => {
+      if (level === 'account') return;
+      const text = putStatus === 1 ? '投放中' : putStatus === 2 ? '暂停' : `状态${putStatus}`;
+      setRows((prev) => {
+        const next = prev.map((r) =>
+          ids.has(hierRowKey(r)) ? { ...r, putStatus, putStatusText: text } : r,
+        );
+        writeHierCache(level, { key: cacheKeyRef.current, rows: next, savedAt: new Date().toISOString(), failures: failuresRef.current });
+        return next;
+      });
+      setSavedAt(new Date().toISOString());
+    },
+    [level],
+  );
+
+  return { rows, savedAt, failures, loading, progress, reload, patchStatus };
 }
 
 /** 关键字筛选：账户名/ID、计划名、组名、创意名、各层 ID 任意命中即保留 */
+/** 行唯一键：与 Table rowKey 保持一致 */
+export function hierRowKey(r: HierRow): string {
+  return `${r.advertiserId}-${r.creativeId ?? r.unitId}`;
+}
+
 export function hierRowMatches(row: HierRow, kw: string): boolean {
   if (!kw) return true;
   const hay = [
