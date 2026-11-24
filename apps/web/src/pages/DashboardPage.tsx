@@ -371,6 +371,13 @@ interface CacheEntry {
 
 type CacheMap = Record<string, CacheEntry>;
 
+/** 拉取全失败的整份结果（例如凭证刚失效时每行都带 error）：这种「零数据」不能当缓存留着，
+ * 否则授权恢复后页面还在展示一份看起来正常的 0.00 报表。 */
+function isFailedResult(result: OverviewResult | null | undefined): boolean {
+  const rows = result?.accounts ?? [];
+  return rows.length > 0 && rows.every((a) => !!a.error);
+}
+
 function readCache(): CacheMap {
   try {
     const raw = localStorage.getItem(CACHE_KEY);
@@ -380,7 +387,14 @@ function readCache(): CacheMap {
   }
 }
 
+/** 取一份可用缓存：全失败的缓存视为没有（触发重新拉取） */
+function readCacheEntry(key: string): CacheEntry | undefined {
+  const hit = readCache()[key];
+  return hit && !isFailedResult(hit.result) ? hit : undefined;
+}
+
 function writeCache(key: string, entry: CacheEntry): void {
+  if (isFailedResult(entry.result)) return; // 全失败的「零数据」不入缓存
   try {
     const map = readCache();
     map[key] = entry;
@@ -502,7 +516,7 @@ export default function DashboardPage() {
 
   // 参数变化：有缓存直接展示；没有缓存自动拉一次（切换历史日期无需手动同步）
   useEffect(() => {
-    const cache = readCache()[paramKey];
+    const cache = readCacheEntry(paramKey);
     if (cache) {
       setResult(cache.result);
       setTrend(cache.trend);
@@ -519,7 +533,7 @@ export default function DashboardPage() {
     if (!autoRefresh) return;
     // 切回本页时缓存可能已过期（组件卸载期间定时器不跑）：超过 5 分钟就立刻补拉一次，
     // 不然要傻等满一个周期才有新数。（无缓存的情况由上面 paramKey 的 effect 负责首拉）
-    const cached = readCache()[paramKeyRef.current];
+    const cached = readCacheEntry(paramKeyRef.current);
     if (cached && Date.now() - new Date(cached.savedAt).getTime() > 5 * 60_000) {
       void fetchData(paramKeyRef.current);
     }
@@ -968,19 +982,16 @@ export default function DashboardPage() {
   };
 
   /** 账户表勾选列：与顶部账户下拉同源（selected，空=全部）。
-   * 选了几个账户，汇总/走势/组/创意明细就只算这几个账户 —— 层层嵌套的源头。 */
+   * 默认不勾 = 看全部账户（不要默认全勾，满屏勾选很刺眼）；勾了几个就只看这几个 —— 层层嵌套的源头。 */
   const accountRowSelection = {
-    selectedRowKeys: selected.length > 0 ? selected : filteredAccounts.map((a) => a.advertiserId),
-    onChange: (keys: React.Key[]) => {
-      setSelected(keys.map(String));
-      if (keys.length === 0) message.info('未勾选任何账户时默认查看全部账户');
-    },
+    selectedRowKeys: selected,
+    onChange: (keys: React.Key[]) => setSelected(keys.map(String)),
     columnWidth: 36,
     fixed: true as const,
   };
 
   const noAccounts = usable.length === 0;
-  const cache = result ? readCache()[paramKey] : undefined;
+  const cache = result ? readCacheEntry(paramKey) : undefined;
   // 单日：分时走势有数据才显示；多天：始终显示按天走势（横坐标=日期，不让图表消失）
   const showChart =
     isSingleDay
@@ -1126,6 +1137,20 @@ export default function DashboardPage() {
 
       {result && (
         <>
+          {isFailedResult(result) && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="本次拉取全部失败，下面的 0.00 不是真实数据"
+              description={
+                <span style={{ fontSize: 12 }}>
+                  {result.accounts.find((a) => a.error)?.error ?? '未知错误'}
+                  （授权或网络恢复后点「拉取数据」重新获取；失败结果不会写入缓存）
+                </span>
+              }
+            />
+          )}
           <div className="metric-grid">
             <MetricCard label="消耗" value={fmtMoney(viewTotals.charge)} unit="元" />
             <MetricCard
@@ -1211,7 +1236,7 @@ export default function DashboardPage() {
                 <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
                   {' '}
                   {detailLevel === 'account'
-                    ? '—— 点击「进入账户」查看计划/组/创意并调整'
+                    ? '—— 点击「进入账户」查看计划/组/创意并调整；勾选左侧方框可只看所选账户（不勾 = 全部）'
                     : `—— 指标为 ${hierStart} ~ ${hierEnd} 合计；点账户名进入下钻调整`}
                 </Typography.Text>
               </span>
