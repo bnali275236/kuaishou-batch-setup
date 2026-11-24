@@ -237,6 +237,39 @@ const metricColumns = (opts: { withBudget: boolean; withBid: boolean }): Columns
     : []),
 ];
 
+/** 计划明细：账户 / 计划 / 状态(含开关) / 指标 / 日预算 */
+export function buildCampaignColumns(opts: HierColumnOpts): ColumnsType<HierRow> {
+  const { onOpenAccount } = opts;
+  return [
+    {
+      title: '广告账户',
+      key: 'account',
+      width: 200,
+      fixed: 'left',
+      render: (_, r) => accountCell(r, onOpenAccount),
+    },
+    {
+      title: '计划',
+      key: 'campaign',
+      width: 300,
+      render: (_, r) => nameCell(r.campaignName, r.campaignId, { bold: true, tip: r.campaignName ?? undefined }),
+    },
+    { title: '状态', key: 'status', dataIndex: 'putStatusText', width: 110, render: (_, r) => statusCell(r, opts) },
+    ...metricColumns({ withBudget: true, withBid: false }),
+    {
+      title: '操作',
+      key: 'ops',
+      width: 92,
+      fixed: 'right',
+      render: (_, r) => (
+        <a style={{ fontSize: 12 }} onClick={() => onOpenAccount(r.advertiserId)}>
+          进入账户
+        </a>
+      ),
+    },
+  ];
+}
+
 /** 广告组明细：账户 / 计划 / 组 / 状态(含开关) / 指标 / 预算 / 出价 */
 export function buildUnitColumns(opts: HierColumnOpts): ColumnsType<HierRow> {
   const { onOpenAccount } = opts;

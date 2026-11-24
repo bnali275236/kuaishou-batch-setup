@@ -11,7 +11,7 @@ import { api } from '../../api/client';
  * 结构数据 5 分钟内复用（切组/创意视图不重复拉），指标按「层级+账户集+日期」缓存一份。
  * ------------------------------------------------------------------ */
 
-export type DetailLevel = 'account' | 'unit' | 'creative';
+export type DetailLevel = 'account' | 'campaign' | 'unit' | 'creative';
 
 interface StructureItem {
   id: string;
@@ -166,7 +166,7 @@ function buildRow(
 }
 
 async function loadLevel(
-  level: 'unit' | 'creative',
+  level: 'campaign' | 'unit' | 'creative',
   accounts: HierAccountRef[],
   startDate: string,
   endDate: string,
@@ -186,7 +186,9 @@ async function loadLevel(
       try {
         const [campaigns, units, creatives, report] = await Promise.all([
           structureOf(acct.advertiserId, 'campaign', force),
-          structureOf(acct.advertiserId, 'unit', force),
+          level === 'campaign'
+            ? Promise.resolve({ items: [] as StructureItem[], error: undefined as string | undefined })
+            : structureOf(acct.advertiserId, 'unit', force),
           level === 'creative'
             ? structureOf(acct.advertiserId, 'creative', force)
             : Promise.resolve({ items: [] as StructureItem[], error: undefined as string | undefined }),
@@ -208,7 +210,60 @@ async function loadLevel(
         const campStatus = new Map(campaigns.items.map((c) => [c.id, c.putStatus]));
         if (!isAlive()) return;
 
-        if (level === 'unit') {
+        if (level === 'campaign') {
+          const metricMap = aggregateMetrics(report.rows ?? [], (r) => r.campaignId);
+          const seen = new Set<string>();
+          for (const c of campaigns.items) {
+            seen.add(c.id);
+            rows.push(
+              buildRow(
+                {
+                  advertiserId: acct.advertiserId,
+                  accountName: acct.accountName,
+                  campaignId: c.id,
+                  campaignName: c.name,
+                  // 计划层：生效状态就是自身状态
+                  campaignPutStatus: c.putStatus,
+                  unitId: null,
+                  unitName: null,
+                  creativeId: null,
+                  creativeName: null,
+                  putStatus: c.putStatus,
+                  putStatusText: c.putStatusText,
+                  dayBudgetYuan: c.dayBudgetYuan,
+                  bidYuan: c.bidYuan,
+                  bidType: c.bidType,
+                },
+                metricMap.get(c.id),
+              ),
+            );
+          }
+          // 列表没返回但有消耗的计划：照样展示（别让钱凭空消失）
+          for (const [id, m] of metricMap) {
+            if (seen.has(id)) continue;
+            rows.push(
+              buildRow(
+                {
+                  advertiserId: acct.advertiserId,
+                  accountName: acct.accountName,
+                  campaignId: id,
+                  campaignName: null,
+                  campaignPutStatus: null,
+                  unitId: null,
+                  unitName: null,
+                  creativeId: null,
+                  creativeName: null,
+                  putStatus: 0,
+                  putStatusText: '—',
+                  dayBudgetYuan: 0,
+                  bidYuan: 0,
+                  bidType: null,
+                },
+                m,
+              ),
+            );
+          }
+        } else if (level === 'unit') {
           const metricMap = aggregateMetrics(report.rows ?? [], (r) => r.unitId);
           const seen = new Set<string>();
           for (const u of units.items) {
@@ -338,9 +393,11 @@ interface HierCache {
   failures: HierFailure[];
 }
 
-const cacheStorageKey = (level: 'unit' | 'creative') => `wkbd_hier_cache_${level}`;
+type CacheLevel = 'campaign' | 'unit' | 'creative';
 
-function readHierCache(level: 'unit' | 'creative'): HierCache | null {
+const cacheStorageKey = (level: CacheLevel) => `wkbd_hier_cache_${level}`;
+
+function readHierCache(level: CacheLevel): HierCache | null {
   try {
     const raw = localStorage.getItem(cacheStorageKey(level));
     if (!raw) return null;
@@ -351,7 +408,7 @@ function readHierCache(level: 'unit' | 'creative'): HierCache | null {
   }
 }
 
-function writeHierCache(level: 'unit' | 'creative', data: HierCache): void {
+function writeHierCache(level: CacheLevel, data: HierCache): void {
   try {
     localStorage.setItem(cacheStorageKey(level), JSON.stringify(data));
   } catch {
@@ -463,12 +520,13 @@ export function useHierarchy(params: {
   const patchStatus = useCallback(
     (ids: Set<string>, putStatus: number) => {
       if (level === 'account') return;
+      const lv: CacheLevel = level;
       const text = putStatus === 1 ? '投放中' : putStatus === 2 ? '暂停' : `状态${putStatus}`;
       setRows((prev) => {
         const next = prev.map((r) =>
           ids.has(hierRowKey(r)) ? { ...r, putStatus, putStatusText: text } : r,
         );
-        writeHierCache(level, { key: cacheKeyRef.current, rows: next, savedAt: new Date().toISOString(), failures: failuresRef.current });
+        writeHierCache(lv, { key: cacheKeyRef.current, rows: next, savedAt: new Date().toISOString(), failures: failuresRef.current });
         return next;
       });
       setSavedAt(new Date().toISOString());
@@ -482,7 +540,7 @@ export function useHierarchy(params: {
 /** 关键字筛选：账户名/ID、计划名、组名、创意名、各层 ID 任意命中即保留 */
 /** 行唯一键：与 Table rowKey 保持一致 */
 export function hierRowKey(r: HierRow): string {
-  return `${r.advertiserId}-${r.creativeId ?? r.unitId}`;
+  return `${r.advertiserId}-${r.creativeId ?? r.unitId ?? r.campaignId ?? 'row'}`;
 }
 
 export function hierRowMatches(row: HierRow, kw: string): boolean {
