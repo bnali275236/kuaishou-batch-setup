@@ -73,17 +73,32 @@ function nameCell(name: string | null, id: string | null, opts?: { bold?: boolea
 
 const STATUS_COLOR: Record<number, string> = { 1: '#0F6E56', 2: '#B27B18', 3: '#A32D2D' };
 
-/** 状态 + 启停开关。删除/未知状态（结构列表没返回的兜底行）只展示文字，不给开关 */
+/** 状态 + 启停开关。
+ * 生效状态 = 自身状态 ∧ 所属计划状态：计划暂停时组/创意开着也不会投放，
+ * 显示「计划暂停」（与磁力引擎后台口径一致），开关控制的是自身状态。 */
 function statusCell(row: HierRow, opts?: HierColumnOpts) {
-  const text = <span style={{ fontSize: 12, color: STATUS_COLOR[row.putStatus] ?? '#888780' }}>{row.putStatusText}</span>;
+  const campPaused = row.campaignPutStatus === 2;
+  const notDelivering = campPaused && row.putStatus === 1;
+  const text = (
+    <span style={{ fontSize: 12, color: notDelivering ? '#B27B18' : STATUS_COLOR[row.putStatus] ?? '#888780' }}>
+      {notDelivering ? '计划暂停' : row.putStatusText}
+    </span>
+  );
   const canToggle =
     !!opts?.onToggleStatus && (row.putStatus === 1 || row.putStatus === 2);
   if (!canToggle) return text;
   const readOnly = opts?.readOnlySet?.has(row.advertiserId) ?? false;
   const busy = opts?.statusBusy?.has(hierRowKey(row)) ?? false;
+  const tip = readOnly
+    ? '代投账户为只读，不能调整投放状态'
+    : notDelivering
+      ? '组/创意自身开启，但所属计划已暂停——当前不会投放；开关只控制自身状态，计划要在「进入账户」的计划列表里开'
+      : row.putStatus === 1
+        ? '点击暂停投放'
+        : '点击开启投放';
   return (
     <Space size={6}>
-      <Tooltip title={readOnly ? '代投账户为只读，不能调整投放状态' : row.putStatus === 1 ? '点击暂停投放' : '点击开启投放'}>
+      <Tooltip title={tip}>
         <Switch
           size="small"
           checked={row.putStatus === 1}

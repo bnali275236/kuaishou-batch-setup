@@ -45,6 +45,9 @@ export interface HierRow {
   accountName: string | null;
   campaignId: string | null;
   campaignName: string | null;
+  /** 所属计划的投放状态（1 投放中 / 2 暂停 / 3 删除；查不到为 null）：
+   * 计划暂停时组/创意自身开着也不会投放 —— 状态列要按「生效状态」展示 */
+  campaignPutStatus: number | null;
   unitId: string | null;
   unitName: string | null;
   creativeId: string | null;
@@ -132,6 +135,7 @@ function buildRow(
     accountName: string | null;
     campaignId: string | null;
     campaignName: string | null;
+    campaignPutStatus: number | null;
     unitId: string | null;
     unitName: string | null;
     creativeId: string | null;
@@ -201,6 +205,7 @@ async function loadLevel(
         if (err) failures.push({ advertiserId: acct.advertiserId, message: err });
 
         const campName = new Map(campaigns.items.map((c) => [c.id, c.name]));
+        const campStatus = new Map(campaigns.items.map((c) => [c.id, c.putStatus]));
         if (!isAlive()) return;
 
         if (level === 'unit') {
@@ -215,6 +220,7 @@ async function loadLevel(
                   accountName: acct.accountName,
                   campaignId: u.campaignId,
                   campaignName: u.campaignId ? campName.get(u.campaignId) ?? null : null,
+                  campaignPutStatus: u.campaignId ? campStatus.get(u.campaignId) ?? null : null,
                   unitId: u.id,
                   unitName: u.name,
                   creativeId: null,
@@ -239,6 +245,7 @@ async function loadLevel(
                   accountName: acct.accountName,
                   campaignId: m.campaignId,
                   campaignName: m.campaignId ? campName.get(m.campaignId) ?? null : null,
+                  campaignPutStatus: m.campaignId ? campStatus.get(m.campaignId) ?? null : null,
                   unitId: id,
                   unitName: null,
                   creativeId: null,
@@ -268,6 +275,7 @@ async function loadLevel(
                   accountName: acct.accountName,
                   campaignId,
                   campaignName: campaignId ? campName.get(campaignId) ?? null : null,
+                  campaignPutStatus: campaignId ? campStatus.get(campaignId) ?? null : null,
                   unitId: c.unitId,
                   unitName: c.unitId ? unitName.get(c.unitId) ?? null : null,
                   creativeId: c.id,
@@ -291,6 +299,7 @@ async function loadLevel(
                   accountName: acct.accountName,
                   campaignId: m.campaignId,
                   campaignName: m.campaignId ? campName.get(m.campaignId) ?? null : null,
+                  campaignPutStatus: m.campaignId ? campStatus.get(m.campaignId) ?? null : null,
                   unitId: m.unitId,
                   unitName: m.unitId ? unitName.get(m.unitId) ?? null : null,
                   creativeId: id,
