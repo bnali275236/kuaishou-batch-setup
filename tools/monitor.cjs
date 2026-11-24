@@ -806,7 +806,14 @@ const PAUSE_EXEMPT_FILE = path.join(RUNTIME, 'pause-exempt.json');
 function loadPauseExempt() {
   try {
     const j = JSON.parse(fs.readFileSync(PAUSE_EXEMPT_FILE, 'utf-8'));
-    return new Set(j.ids || []);
+    // 兼容两种格式：{ids:[...]} 数组；或以计划 ID 为键的映射对象（_note 是说明字段，2026-11-24 实际格式）。
+    // ⚠️ 16:00 事故：文件是键值映射，旧代码只认 j.ids → 豁免集为空 → 把 8 条特意暂停的矩阵计划全部自动重开。
+    if (Array.isArray(j.ids)) return new Set(j.ids.map(String));
+    return new Set(
+      Object.keys(j)
+        .filter((k) => k !== '_note' && j[k] != null)
+        .map(String),
+    );
   } catch {
     return new Set();
   }
