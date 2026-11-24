@@ -453,6 +453,8 @@ export default function DashboardPage() {
   const [chartCollapsed, setChartCollapsed] = useState(false);
   /** 明细表展示层级：账户（默认）/ 广告组 / 创意 —— 后两者直接平铺所有账户的组、创意 */
   const [detailLevel, setDetailLevel] = useState<DetailLevel>(readDetailLevel);
+  /** 账户表勾选：纯筛选标记，不影响数据拉取范围；决定组/创意视图看哪些账户的下级（层层嵌套） */
+  const [selAccounts, setSelAccounts] = useState<string[]>([]);
   /** 广告组勾选（key = advertiserId-unitId）：批量启停用；且创意视图按它层层过滤 */
   const [selUnits, setSelUnits] = useState<string[]>([]);
   /** 创意勾选（key = advertiserId-creativeId）：仅批量启停用 */
@@ -558,14 +560,20 @@ export default function DashboardPage() {
 
   /* —— 组 / 创意层级明细 ——
    * 平台只提供单账户的组/创意接口，这里按账户扇出后平铺成一张表；
-   * 结构 5 分钟进程内复用（切组↔创意不重复拉），结果按「层级+账户集+日期」落本地缓存。 */
-  const hierAccounts = useMemo(
+   * 结构 5 分钟进程内复用（切组↔创意不重复拉），结果按「层级+账户集+日期」落本地缓存。
+   * 账户表的勾选（selAccounts）不改变数据拉取范围，只筛「看哪些账户的组/创意」——层层嵌套。 */
+  const hierAccountsAll = useMemo(
     () =>
       (result?.accounts ?? []).map((a) => ({
         advertiserId: a.advertiserId,
         accountName: a.accountName ?? null,
       })),
     [result],
+  );
+  const selAccountSet = useMemo(() => new Set(selAccounts), [selAccounts]);
+  const hierAccounts = useMemo(
+    () => (selAccountSet.size > 0 ? hierAccountsAll.filter((a) => selAccountSet.has(a.advertiserId)) : hierAccountsAll),
+    [hierAccountsAll, selAccountSet],
   );
   const hierToday = dayjs().format('YYYY-MM-DD');
   const hierMinDate = dayjs().subtract(6, 'day').format('YYYY-MM-DD');
@@ -970,6 +978,7 @@ export default function DashboardPage() {
     selectedRowKeys: selUnits,
     onChange: (keys: React.Key[]) => setSelUnits(keys.map(String)),
     getCheckboxProps: (r: HierRow) => ({ disabled: !r.unitId }),
+    preserveSelectedRowKeys: true,
     columnWidth: 36,
     fixed: true as const,
   };
@@ -977,15 +986,17 @@ export default function DashboardPage() {
     selectedRowKeys: selCreatives,
     onChange: (keys: React.Key[]) => setSelCreatives(keys.map(String)),
     getCheckboxProps: (r: HierRow) => ({ disabled: !r.creativeId }),
+    preserveSelectedRowKeys: true,
     columnWidth: 36,
     fixed: true as const,
   };
 
-  /** 账户表勾选列：与顶部账户下拉同源（selected，空=全部）。
-   * 默认不勾 = 看全部账户（不要默认全勾，满屏勾选很刺眼）；勾了几个就只看这几个 —— 层层嵌套的源头。 */
+  /** 账户表勾选列：纯筛选（selAccounts，空=全部），勾选不会触发重新拉数据、列表也不收起；
+   * 选中账户只决定切到「广告组/创意」时看哪些账户的下级。点账户名才是进入账户调整。 */
   const accountRowSelection = {
-    selectedRowKeys: selected,
-    onChange: (keys: React.Key[]) => setSelected(keys.map(String)),
+    selectedRowKeys: selAccounts,
+    onChange: (keys: React.Key[]) => setSelAccounts(keys.map(String)),
+    preserveSelectedRowKeys: true,
     columnWidth: 36,
     fixed: true as const,
   };
@@ -1236,7 +1247,7 @@ export default function DashboardPage() {
                 <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
                   {' '}
                   {detailLevel === 'account'
-                    ? '—— 点击「进入账户」查看计划/组/创意并调整；勾选左侧方框可只看所选账户（不勾 = 全部）'
+                    ? '—— 点击账户名进入该账户调整；勾选左侧方框只筛选「广告组/创意」视图的账户范围（不勾 = 全部，不影响上方数据）'
                     : `—— 指标为 ${hierStart} ~ ${hierEnd} 合计；点账户名进入下钻调整`}
                 </Typography.Text>
               </span>
@@ -1406,7 +1417,12 @@ export default function DashboardPage() {
                         </Button>
                       </div>
                     )}
-                {/* 层层嵌套提示：创意视图被「选中的广告组」过滤 */}
+                {/* 层层嵌套提示 */}
+                {selAccounts.length > 0 && (
+                  <Tag closable onClose={() => setSelAccounts([])} style={{ fontSize: 12, marginBottom: 8 }}>
+                    已按选中的 {selAccounts.length} 个账户过滤
+                  </Tag>
+                )}
                 {detailLevel === 'creative' && selUnits.length > 0 && (
                   <div style={{ marginBottom: 8 }}>
                     <Tag
