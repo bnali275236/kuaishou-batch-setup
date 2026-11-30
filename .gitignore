@@ -56,3 +56,5 @@ apps/electron/resources/web/
 
 # bundled node.exe for the web launcher (87MB, machine-local)
 tools/node/
+.tmp-*
+.tmp*
