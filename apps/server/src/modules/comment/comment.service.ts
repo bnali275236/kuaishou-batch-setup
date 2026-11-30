@@ -94,6 +94,17 @@ export interface ShieldItem {
   photoId: string;
 }
 
+/** 批量操作的行：每行自带账户（跨账户平铺的表格里一行可能来自不同账户） */
+export interface BatchShieldItem extends ShieldItem {
+  advertiserId: string;
+}
+
+export interface BatchReplyItem extends BatchShieldItem {
+  photoAuthorId: string;
+  replyToUserId: string;
+  content: string;
+}
+
 @Injectable()
 export class CommentService {
   private readonly logger = new Logger(CommentService.name);
@@ -274,6 +285,112 @@ export class CommentService {
       done += chunk.length;
     }
     return { shielded: done };
+  }
+
+  /**
+   * 批量屏蔽（跨账户）。
+   * 平铺表格里勾选的评论可能来自不同账户，平台接口只能按单账户下发 →
+   * 服务端按 advertiserId 分组、每组单独过只读校验、再按 50 条分片。
+   * 单账户失败不影响其他账户，失败原因逐账户返回。
+   */
+  async shieldBatch(items: BatchShieldItem[]) {
+    const clean = (items ?? []).filter((it) => it?.advertiserId && it?.commentId && it?.photoId);
+    if (clean.length === 0) throw new BadRequestException('未选择要屏蔽的评论');
+
+    const groups = new Map<string, BatchShieldItem[]>();
+    for (const it of clean) {
+      const arr = groups.get(it.advertiserId);
+      if (arr) arr.push(it);
+      else groups.set(it.advertiserId, [it]);
+    }
+
+    const failures: Array<{ advertiserId: string; count: number; message: string }> = [];
+    let shielded = 0;
+    for (const [advertiserId, list] of groups) {
+      try {
+        await this.assertWritable(advertiserId);
+        for (const chunk of this.chunk(list, SHIELD_BATCH)) {
+          await this.gateway.call({
+            advertiserId,
+            path: MAPI_PATHS.COMMENT_SHIELD,
+            body: {
+              advertiser_id: this.numericId(advertiserId),
+              shield_list: chunk.map((it) => ({ comment_id: Number(it.commentId), photo_id: it.photoId })),
+            },
+            action: 'comment/shield',
+            category: 'create',
+          });
+          shielded += chunk.length;
+        }
+      } catch (err) {
+        const message = (err as Error)?.message ?? '请求失败';
+        failures.push({ advertiserId, count: list.length, message });
+        this.logger.warn(`批量屏蔽失败 ${advertiserId}: ${message}`);
+      }
+    }
+    return { shielded, requested: clean.length, failures };
+  }
+
+  /** 批量回复（同一条文案回多条评论，跨账户分组；逐条核对平台 reply_result） */
+  async replyBatch(items: BatchReplyItem[]) {
+    const clean = (items ?? []).filter(
+      (it) => it?.advertiserId && it?.commentId && it?.photoId && String(it?.content ?? '').trim(),
+    );
+    if (clean.length === 0) throw new BadRequestException('未选择要回复的评论或回复内容为空');
+
+    const groups = new Map<string, BatchReplyItem[]>();
+    for (const it of clean) {
+      const arr = groups.get(it.advertiserId);
+      if (arr) arr.push(it);
+      else groups.set(it.advertiserId, [it]);
+    }
+
+    const results: Array<{ advertiserId: string; commentId: string; ok: boolean; code?: number; message?: string }> = [];
+    for (const [advertiserId, list] of groups) {
+      try {
+        await this.assertWritable(advertiserId);
+      } catch (err) {
+        const message = (err as Error)?.message ?? '请求失败';
+        for (const it of list) results.push({ advertiserId, commentId: it.commentId, ok: false, message });
+        continue;
+      }
+      for (const chunk of this.chunk(list, REPLY_BATCH)) {
+        try {
+          const data = await this.gateway.call<{ reply_result_list?: Array<Record<string, unknown>> }>({
+            advertiserId,
+            path: MAPI_PATHS.COMMENT_REPLY,
+            body: {
+              advertiser_id: this.numericId(advertiserId),
+              reply_list: chunk.map((it) => ({
+                reply_to_comment_id: Number(it.commentId),
+                photo_id: it.photoId,
+                photo_author_id: Number(it.photoAuthorId),
+                reply_to_user_id: Number(it.replyToUserId),
+                reply_content: it.content.trim(),
+              })),
+            },
+            action: 'comment/reply',
+            category: 'create',
+          });
+          const list2 = data?.reply_result_list ?? [];
+          for (const it of chunk) {
+            const hit = list2.find((r) => String(r.reply_to_comment_id) === String(it.commentId));
+            const code = hit ? Number(hit.reply_result) : undefined;
+            results.push({
+              advertiserId,
+              commentId: it.commentId,
+              ok: code === 1,
+              code,
+              message: code === 1 ? undefined : code ? `平台返回 ${code}` : '平台未返回该条结果',
+            });
+          }
+        } catch (err) {
+          const message = (err as Error)?.message ?? '请求失败';
+          for (const it of chunk) results.push({ advertiserId, commentId: it.commentId, ok: false, message });
+        }
+      }
+    }
+    return { results, ok: results.filter((r) => r.ok).length, total: results.length };
   }
 
   /** 置顶 / 取消置顶 */

@@ -29,6 +29,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import dayjs, { Dayjs } from 'dayjs';
 import { useEffect, useMemo, useState } from 'react';
+import type { Key } from 'react';
 import type { AccountSummary } from '@wkbd/shared';
 import { api, explainError } from '../api/client';
 import { quickPresets } from '../components/QuickRanges';
@@ -83,6 +84,9 @@ const QUICK_REPLIES = [
 ];
 
 const timeText = (ms: number) => (ms ? dayjs(ms).format('MM-DD HH:mm') : '—');
+
+/** 行标识：同一评论可能被多个账户覆盖，主账户 + 评论 ID 唯一定位一行 */
+const rowKeyOf = (r: CommentRow) => `${r.advertiserId}-${r.commentId}`;
 
 export default function CommentCenterPage() {
   const { message, modal } = App.useApp();
@@ -175,6 +179,163 @@ export default function CommentCenterPage() {
     }),
     [rows],
   );
+
+  /* ---------------- 批量选择 ---------------- */
+
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const keySet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+  /** 选中的行（按当前数据回捞，翻页/刷新后自动丢掉已不存在的 key） */
+  const selectedRows = useMemo(() => rows.filter((r) => keySet.has(rowKeyOf(r))), [rows, keySet]);
+
+  const rowSelection = {
+    selectedRowKeys: selectedKeys,
+    onChange: (keys: Key[]) => setSelectedKeys(keys.map(String)),
+    /** 翻页、筛选后已勾的仍保留 */
+    preserveSelectedRowKeys: true,
+    /** 代投只读账户的评论不能改，直接禁勾 */
+    getCheckboxProps: (r: CommentRow) => ({ disabled: readOnlySet.has(r.advertiserId) }),
+    columnWidth: 36,
+    fixed: true as const,
+  };
+
+  const [batchBusy, setBatchBusy] = useState(false);
+
+  /** 批量屏蔽：跳过已屏蔽的，按账户分组由服务端下发 */
+  const doBatchShield = () => {
+    const targets = selectedRows.filter((r) => r.shieldStatus !== 2);
+    const skipped = selectedRows.length - targets.length;
+    if (targets.length === 0) {
+      message.info('选中的评论都已被屏蔽');
+      return;
+    }
+    modal.confirm({
+      title: `确认屏蔽选中的 ${targets.length} 条评论？`,
+      width: 520,
+      content: (
+        <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+          <div style={{ maxHeight: 150, overflow: 'auto', marginBottom: 8, color: 'rgba(128,128,128,.95)' }}>
+            {targets.slice(0, 8).map((r) => (
+              <div key={rowKeyOf(r)}>
+                {r.nickname || '匿名用户'}：{r.content || '[表情/图片]'}
+              </div>
+            ))}
+            {targets.length > 8 && <div>… 等共 {targets.length} 条</div>}
+          </div>
+          {skipped > 0 && <div style={{ marginBottom: 6 }}>已跳过 {skipped} 条已屏蔽的评论。</div>}
+          <div>
+            涉及 {new Set(targets.map((r) => r.advertiserId)).size} 个账户。<b>屏蔽后不可撤销</b>
+            ——平台没有取消屏蔽的接口。
+          </div>
+        </div>
+      ),
+      okText: '确认屏蔽',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        setBatchBusy(true);
+        try {
+          const res = await api.post<{
+            shielded: number;
+            requested: number;
+            failures: Array<{ advertiserId: string; count: number; message: string }>;
+          }>('/api/comment/shield-batch', {
+            items: targets.map((r) => ({
+              advertiserId: r.advertiserId,
+              commentId: r.commentId,
+              photoId: r.photoId,
+            })),
+          });
+          if (res.failures?.length) {
+            modal.warning({
+              title: `已屏蔽 ${res.shielded} 条，${res.failures.length} 个账户失败`,
+              content: (
+                <div style={{ fontSize: 13 }}>
+                  {res.failures.map((f) => (
+                    <div key={f.advertiserId}>
+                      {f.advertiserId}（{f.count} 条）：{f.message}
+                    </div>
+                  ))}
+                </div>
+              ),
+            });
+          } else {
+            message.success(`已屏蔽 ${res.shielded} 条评论`);
+          }
+          setSelectedKeys([]);
+          await refetch();
+          if (thread) void loadThread(thread, true);
+        } catch (err) {
+          message.error(explainError(err));
+          throw err;
+        } finally {
+          setBatchBusy(false);
+        }
+      },
+    });
+  };
+
+  /* ---------------- 批量回复 ---------------- */
+
+  const [batchReplyOpen, setBatchReplyOpen] = useState(false);
+  const [batchReplyText, setBatchReplyText] = useState('');
+
+  const submitBatchReply = async () => {
+    const text = batchReplyText.trim();
+    if (!text) {
+      message.warning('回复内容不能为空');
+      return;
+    }
+    const targets = selectedRows;
+    if (targets.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const res = await api.post<{
+        results: Array<{ advertiserId: string; commentId: string; ok: boolean; message?: string }>;
+        ok: number;
+        total: number;
+      }>('/api/comment/reply-batch', {
+        items: targets.map((r) => ({
+          advertiserId: r.advertiserId,
+          commentId: r.commentId,
+          photoId: r.photoId,
+          photoAuthorId: r.photoAuthorId,
+          replyToUserId: r.authorId,
+          content: text,
+        })),
+      });
+      if (res.ok === res.total) {
+        message.success(`已回复 ${res.ok} 条评论`);
+      } else {
+        theFailed(res.results);
+      }
+      setBatchReplyOpen(false);
+      setBatchReplyText('');
+      setSelectedKeys([]);
+      await refetch();
+    } catch (err) {
+      message.error(explainError(err));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  /** 批量回复的部分失败明细 */
+  const theFailed = (list: Array<{ commentId: string; ok: boolean; message?: string }>) => {
+    const bad = list.filter((r) => !r.ok);
+    modal.warning({
+      title: `${list.length - bad.length} 条成功、${bad.length} 条失败`,
+      content: (
+        <div style={{ fontSize: 13, maxHeight: 200, overflow: 'auto' }}>
+          {bad.slice(0, 10).map((r) => (
+            <div key={r.commentId}>
+              {r.commentId}：{r.message ?? '平台未确认成功'}
+            </div>
+          ))}
+          {bad.length > 10 && <div>… 等共 {bad.length} 条</div>}
+        </div>
+      ),
+    });
+  };
 
   /* ---------------- 回复 ---------------- */
 
@@ -521,20 +682,82 @@ export default function CommentCenterPage() {
 
       {data?.truncated && (
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-          单账户最多取最近 200 条，已截断；可缩小时间范围查看更多。
+          单账户最多取最近 300 条，已截断；可缩小时间范围查看更多。
         </Typography.Text>
       )}
 
+      {/* 批量操作工具条：勾选后出现 */}
+      {selectedRows.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            gap: 8,
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            marginBottom: 8,
+            padding: '6px 10px',
+            borderRadius: 8,
+            background: 'rgba(83,74,183,.06)',
+          }}
+        >
+          <Typography.Text style={{ fontSize: 12 }}>已选 {selectedRows.length} 条评论</Typography.Text>
+          <Button size="small" danger icon={<DeleteOutlined />} loading={batchBusy} onClick={doBatchShield}>
+            批量屏蔽
+          </Button>
+          <Button size="small" type="primary" icon={<MessageOutlined />} loading={batchBusy} onClick={() => setBatchReplyOpen(true)}>
+            批量回复
+          </Button>
+          <Button size="small" type="text" onClick={() => setSelectedKeys([])}>
+            取消选择
+          </Button>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            勾选跨页保留；代投只读账户的评论不可勾选
+          </Typography.Text>
+        </div>
+      )}
+
       <Table<CommentRow>
-        rowKey={(r) => `${r.advertiserId}-${r.commentId}`}
+        rowKey={rowKeyOf}
         size="small"
         columns={columns}
         dataSource={rows}
         loading={isFetching}
+        rowSelection={rowSelection}
         locale={{ emptyText: <Empty description="这个时间范围内没有评论" /> }}
         pagination={{ pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
-        scroll={{ x: 1320 }}
+        scroll={{ x: 1360 }}
       />
+
+      {/* 批量回复弹窗 */}
+      <Modal
+        open={batchReplyOpen}
+        title={`批量回复 ${selectedRows.length} 条评论`}
+        okText="全部发布"
+        cancelText="取消"
+        confirmLoading={batchBusy}
+        onOk={() => void submitBatchReply()}
+        onCancel={() => setBatchReplyOpen(false)}
+        width={560}
+      >
+        <div style={{ marginBottom: 8, fontSize: 12, color: 'rgba(128,128,128,.95)' }}>
+          同一段文案会逐条回复给选中的评论（按平台上限分批下发，逐条核对结果）。
+        </div>
+        <Space wrap size={6} style={{ marginBottom: 8 }}>
+          {QUICK_REPLIES.map((t) => (
+            <Tag key={t} style={{ cursor: 'pointer' }} onClick={() => setBatchReplyText(t)}>
+              {t}
+            </Tag>
+          ))}
+        </Space>
+        <Input.TextArea
+          rows={4}
+          maxLength={300}
+          showCount
+          value={batchReplyText}
+          onChange={(e) => setBatchReplyText(e.target.value)}
+          placeholder="输入统一回复内容（平台限制 300 字内）"
+        />
+      </Modal>
 
       {/* 回复弹窗 */}
       <Modal
