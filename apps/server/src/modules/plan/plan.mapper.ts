@@ -269,6 +269,10 @@ const TARGET_PASSTHROUGH_KEYS = new Set([
   'region',
   'user_type',
   'ages_range',
+  // 新年龄定向（doc 2571）：ages_range_v2 为 12 档 String[]（18/24/31=31-35/36=36-40/41/46/50/55/60/65/70/75），
+  // age_v2 为自定义区间 {min,max}（max-min>=5，18<=min<=75）；两者与 ages_range 互斥，不要同时下发。
+  'ages_range_v2',
+  'age_v2',
   'gender',
   'platform_os',
   'android_osv',

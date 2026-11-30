@@ -2,6 +2,7 @@ import {
   AlertOutlined,
   AppstoreAddOutlined,
   AppstoreOutlined,
+  CommentOutlined,
   DashboardOutlined,
   FireOutlined,
   SettingOutlined,
@@ -17,6 +18,7 @@ import { api } from './api/client';
 import ShareGate from './components/ShareGate';
 import AccountsPage from './pages/AccountsPage';
 import AppCenterPage from './pages/AppCenterPage';
+import CommentCenterPage from './pages/CommentCenterPage';
 import DashboardPage from './pages/DashboardPage';
 import HotTopicsPage from './pages/HotTopicsPage';
 import MaterialBoardPage from './pages/MaterialBoardPage';
@@ -60,7 +62,7 @@ function Shell() {
 
   const selected = location.pathname.startsWith('/setup')
     ? '/setup'
-    : ['/dashboard', '/materials', '/plan', '/appcenter', '/tasks', '/accounts', '/hot'].find((k) =>
+    : ['/dashboard', '/materials', '/comments', '/plan', '/appcenter', '/tasks', '/accounts', '/hot'].find((k) =>
         location.pathname.startsWith(k),
       ) ?? '/dashboard';
   const needReauth = health?.accounts.grantNeedReauth ?? 0;
@@ -69,6 +71,7 @@ function Shell() {
   const mainItems = [
     { key: '/dashboard', icon: <DashboardOutlined />, label: t('dashboard') },
     { key: '/materials', icon: <VideoCameraOutlined />, label: t('materials') },
+    { key: '/comments', icon: <CommentOutlined />, label: t('comments') },
     { key: '/plan', icon: <AppstoreAddOutlined />, label: t('plan') },
     { key: '/appcenter', icon: <AppstoreOutlined />, label: t('appcenter') },
     { key: '/tasks', icon: <UnorderedListOutlined />, label: t('tasks') },
@@ -170,6 +173,7 @@ function Shell() {
               <Route path="/" element={<Navigate to="/dashboard" replace />} />
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/materials" element={<MaterialBoardPage />} />
+              <Route path="/comments" element={<CommentCenterPage />} />
               <Route path="/plan" element={<PlanCreatePage />} />
               <Route path="/appcenter" element={<AppCenterPage />} />
               <Route path="/tasks" element={<TasksPage />} />

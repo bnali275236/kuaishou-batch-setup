@@ -4,7 +4,9 @@
  *
  * 由定时任务每 30 分钟调用一次（20:30 ~ 23:30），拉今日实时数据并推钉钉私群。
  * 口径：消耗/展示(aclick)/点击(bclick)/激活/付费 + 成本；最近 1 小时增量。
- * 用法：node tools/push-620-halfhour.cjs [--dry]
+ * 用法：node tools/push-620-halfhour.cjs [--dry] [--date=YYYY-MM-DD]
+ *   --date 指定播报日期（缺省=今天）。跨零点跑「当晚最终数据」时必须显式传前一天，
+ *   否则 today 已翻页会推出一张全零卡片。
  */
 const fs = require('fs');
 const path = require('path');
@@ -23,7 +25,12 @@ const DWS_JS =
   );
 
 const now = new Date();
-const ymd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+const dateArg = (process.argv.find((a) => a.startsWith('--date=')) || '').split('=')[1];
+const ymd =
+  dateArg && /^\d{4}-\d{2}-\d{2}$/.test(dateArg)
+    ? dateArg
+    : `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+const isToday = ymd === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 const log = (m) => console.log(`[${hhmm}] ${m}`);
 const yuan = (n) => (n == null || !Number.isFinite(n) ? '—' : (Math.round(n * 100) / 100).toFixed(2));
@@ -92,8 +99,38 @@ function pushDingtalk(card) {
     lastHourLine = `最近1小时：读取失败（${String(e.message).slice(0, 80)}）`;
   }
 
+  // 出价/预算实时读平台，不在卡片里写死（2026-11-24 教训：硬编码导致播报与实操不一致）
+  let bidYuan = null;
+  let planBudgetText = '—';
+  let acctBudgetYuan = null;
+  try {
+    const units = await api('/api/manage/structure', { advertiserId: ADVERTISER_ID, level: 'unit' });
+    const bids = (Array.isArray(units) ? units : []).map((u) => u.bidYuan).filter((b) => Number.isFinite(b));
+    if (bids.length) {
+      const uniq = [...new Set(bids)];
+      bidYuan = uniq.length === 1 ? uniq[0] : `${Math.min(...bids)}~${Math.max(...bids)}`;
+    }
+    const camps = await api('/api/manage/structure', { advertiserId: ADVERTISER_ID, level: 'campaign' });
+    const bs = (Array.isArray(camps) ? camps : []).map((c) => c.dayBudgetYuan);
+    planBudgetText = bs.every((b) => b === 0) ? '不限' : `${bs.join('/')} 元`;
+  } catch (e) {
+    log(`读取出价/计划预算失败：${String(e.message).slice(0, 80)}`);
+  }
+  try {
+    const ab = await api('/api/manage/advertiser-budget/get', { advertiserId: ADVERTISER_ID });
+    const li = Number(ab?.day_budget);
+    if (Number.isFinite(li) && li > 0) acctBudgetYuan = li / 1000;
+  } catch (e) {
+    log(`读取账户预算失败：${String(e.message).slice(0, 80)}`);
+  }
+
+  const budgetLine =
+    acctBudgetYuan == null
+      ? `> 出价 ${bidYuan ?? '—'} 元｜时段今晚 20:00-24:00｜计划预算 ${planBudgetText}｜账户预算读取失败`
+      : `> 出价 ${bidYuan ?? '—'} 元｜时段今晚 20:00-24:00｜计划预算 ${planBudgetText}｜账户预算 ${yuan(acctBudgetYuan)}（已用 ${yuan(charge)}，进度 ${Math.min(100, Math.round((charge / acctBudgetYuan) * 100))}%）`;
+
   const card = [
-    `### 620 付费户 限时投放播报（${hhmm}）`,
+    `### 620 付费户 限时投放播报（${isToday ? hhmm : `${ymd} 全天最终`}）`,
     `- 消耗：**${yuan(charge)} 元**`,
     `- 展示：${aclick}　点击：${bclick}　转化：${conv}`,
     `- 激活：${act}（激活成本 ${cost(charge, act)} 元）`,
@@ -101,7 +138,7 @@ function pushDingtalk(card) {
     `- 监测注册回传：${reg}`,
     `- ${lastHourLine}`,
     '',
-    `> 出价 180 元｜时段今晚 20:00-24:00｜账户预算 1000（当前进度 ${(Math.min(100, Math.round(((charge / 1000) * 100))))}%）`,
+    budgetLine,
   ].join('\n');
 
   log(`今日累计：消耗 ${yuan(charge)} 激活 ${act} 付费 ${pay}`);

@@ -343,8 +343,119 @@ export class AppCenterService {
     return inner;
   }
 
-  /** 5️⃣ 创建 iOS 应用（只要 App Store 链接） */
-  async createIos(input: {
+  /** 【应用中心】应用详情（母包）——升级前回填原信息用 */
+  async detail(advertiserId: string, packageId: string | number): Promise<Record<string, unknown>> {
+    if (!advertiserId) throw new BadRequestException('缺少 advertiserId');
+    const pid = Number(packageId);
+    if (!Number.isFinite(pid) || pid <= 0) throw new BadRequestException('缺少 package_id');
+
+    const data = await this.gateway.call<MapiEnvelope>({
+      advertiserId,
+      path: MAPI_PATHS.APPCENTER_APP_DETAIL,
+      body: { advertiser_id: Number(advertiserId), package_id: pid },
+      action: 'appcenter.app_detail',
+    });
+    return (data.data as Record<string, unknown>) ?? data;
+  }
+
+  /**
+   * 4️⃣b 编辑 Android 应用 = 应用升级（换 APK）。
+   *
+   * 与「创建」的区别只有两处：
+   *   1. 路径 update/android（不是 create/android）；
+   *   2. app_info / package_info 里必须带 app_id / package_id。
+   *
+   * ⚠️ 平台是「整体覆盖」语义：app_info 少传的字段会被清空（不是 merge）。
+   * 所以这里先回读详情，把原有基本信息原样回填，只替换 APK 的 blob_store_key。
+   * 换 APK 且发布成功后，平台会触发应用 & 关联广告组重新送审。
+   */
+  async updateAndroid(input: {
+    advertiserId: string;
+    packageId: string | number;
+    blobStoreKey: string;
+    /** 可选覆盖项（不传一律沿用原值） */
+    appName?: string;
+    sensitivePermissionDesc?: string;
+    appIconUrl?: string;
+    applyAge?: number;
+  }): Promise<Record<string, unknown>> {
+    const advertiserId = String(input.advertiserId ?? '');
+    await this.assertWritable(advertiserId);
+    if (!input.blobStoreKey) throw new BadRequestException('缺少 APK 的 blob_store_key（请先上传安装包）');
+
+    const cur = await this.detail(advertiserId, input.packageId);
+    const appId = pickString(cur, ['app_id']);
+    const packageId = pickString(cur, ['package_id']) ?? String(input.packageId);
+    if (!appId) throw new BadRequestException('回读详情没有 app_id，无法编辑应用');
+
+    // 原值回填：只写有值的字段，避免把平台字段刷成 null
+    const appInfo: Record<string, unknown> = { app_id: Number(appId) };
+    const carry: Array<[string, string[]]> = [
+      ['category', ['category']],
+      ['developer', ['developer']],
+      ['contact_name', ['contact_name']],
+      ['contact_tel', ['contact_tel']],
+      ['contact_email', ['contact_email']],
+      ['location', ['location']],
+      ['offline_app_stores', ['offline_app_stores']],
+      ['online_earn_type', ['online_earn_type']],
+      ['use_sdk', ['use_sdk']],
+      ['function_introduction', ['function_introduction']],
+      ['record_number', ['record_number']],
+      ['document_number', ['document_number']],
+      ['description', ['description']],
+      ['release_type', ['release_type']],
+      ['app_icon_url', ['app_icon_url']],
+      ['app_detail_img', ['app_detail_img']],
+      ['apply_age', ['apply_age']],
+    ];
+    for (const [target, keys] of carry) {
+      const v = cur[keys[0]];
+      if (v === undefined || v === null || v === '') continue;
+      appInfo[target] = v;
+    }
+    if (input.appIconUrl?.trim()) appInfo.app_icon_url = input.appIconUrl.trim();
+    if (input.applyAge) appInfo.apply_age = Number(input.applyAge);
+
+    const packageInfo: Record<string, unknown> = {
+      package_id: Number(packageId),
+      blob_store_key: input.blobStoreKey,
+    };
+    const appName = input.appName?.trim() || pickString(cur, ['real_app_name']);
+    if (appName) packageInfo.app_name = appName;
+    const permDesc = input.sensitivePermissionDesc?.trim() ?? pickString(cur, ['sensitive_permission_desc']);
+    if (permDesc) packageInfo.sensitive_permission_desc = permDesc;
+
+    const privacyInfo: Record<string, unknown> = {};
+    const privacyId = cur.privacy_id;
+    if (privacyId !== undefined && privacyId !== null && String(privacyId) !== '0') {
+      privacyInfo.privacy_id = Number(privacyId);
+    }
+    const privacyUrl = pickString(cur, ['app_privacy_url']);
+    if (privacyUrl) privacyInfo.url = privacyUrl;
+
+    const data = await this.gateway.call<MapiEnvelope>({
+      advertiserId,
+      path: MAPI_PATHS.APPCENTER_APP_UPDATE_ANDROID,
+      category: 'create',
+      timeoutMs: 180_000,
+      body: {
+        advertiser_id: Number(advertiserId),
+        app_info: appInfo,
+        app_privacy_info: privacyInfo,
+        package_info: packageInfo,
+      },
+      action: 'appcenter.app_update_android',
+    });
+
+    const inner = (data.data as Record<string, unknown>) ?? data;
+    this.logger.log(
+      `账户 ${advertiserId} 更新应用 APK：app_id=${appId} package_id=${packageId} key=${input.blobStoreKey}`,
+    );
+    return inner;
+  }
+
+  /** 5️⃣ 创建 iOS 应用（只要 App Store 链接） */  async createIos(input: {
     advertiserId: string;
     iosDownloadUrl: string;
     appIconUrl?: string;

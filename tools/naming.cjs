@@ -102,6 +102,17 @@ function unitName(base, index = 0) {
   return `${base}-${String(index + 1).padStart(2, '0')}`;
 }
 
+/**
+ * 多组计划：组名统一带序号 + 可选标记（如阶梯出价 `4元`），
+ * 例：PZ619-历史爆款-出价-常规-激活-1127-03-6元
+ * 为什么要标记：阶梯出价测试里，光看后台组名分不清哪组是哪个价，回读核对要靠序号硬猜。
+ */
+function unitNameWithMeta(base, index = 0, meta) {
+  const seq = `-${String(index + 1).padStart(2, '0')}`;
+  const tail = meta ? `-${String(meta).trim().replace(/^-+|-+$/g, '')}` : '';
+  return `${base}${seq}${tail}`.slice(0, 120);
+}
+
 /** 创意名 = 素材名去扩展名（便于报表按素材归因） */
 function creativeName(materialName) {
   return String(materialName || '')
@@ -109,4 +120,14 @@ function creativeName(materialName) {
     .trim();
 }
 
-module.exports = { planName, unitName, creativeName, unitCount, splitUnits, BID_MODE, DELIVERY, ACTION };
+module.exports = {
+  planName,
+  unitName,
+  unitNameWithMeta,
+  creativeName,
+  unitCount,
+  splitUnits,
+  BID_MODE,
+  DELIVERY,
+  ACTION,
+};

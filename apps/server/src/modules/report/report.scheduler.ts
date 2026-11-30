@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import dayjs from 'dayjs';
-import { DAILY_CREATE_LIMITS } from '@wkbd/shared';
+import { DAILY_CREATE_LIMITS, REALTIME_REPORT_LOOKBACK_DAYS } from '@wkbd/shared';
 import { AsyncReportService } from './async-report.service';
 import { ReportService } from './report.service';
 
@@ -94,9 +94,15 @@ export class ReportSyncScheduler implements OnModuleInit {
     }
   }
 
+  /**
+   * 刷「近 7 天窗口」。
+   * ⚠️ 起点必须是 today-(LOOKBACK-1)：平台实时报表的边界是 today-6，
+   * 早一天就会整段 assertRange 抛错，导致 09:20 这一轮 21 个账户全部失败、
+   * T-1 定稿修正永远落不了库（2026-11-26 排查：11-24 一直停在当天中途的快照值）。
+   */
   private async syncWindow(): Promise<void> {
     const end = dayjs().subtract(1, 'day').format('YYYY-MM-DD');
-    const start = dayjs().subtract(7, 'day').format('YYYY-MM-DD');
+    const start = dayjs().subtract(REALTIME_REPORT_LOOKBACK_DAYS - 1, 'day').format('YYYY-MM-DD');
     const r = await this.report.syncHistory([], start, end, 'DAILY');
     this.logger.log(
       `盯盘日报（${start} ~ ${end}）：${r.accounts} 个账户，失败 ${r.failures.length} 个`,

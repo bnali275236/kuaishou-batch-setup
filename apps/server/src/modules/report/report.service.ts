@@ -781,25 +781,33 @@ export class ReportService {
             .then((rows) => rows.map((r) => r.advertiserId));
     const failures: string[] = [];
 
+    // 防御：起点早于实时报表边界时整段会被 assertRange 拒掉，让每一户都「失败」而静默不落库。
+    // 这里直接夹到边界内（宁可少补两天，也不要整轮空跑）。
+    const minDate = dayjs().subtract(REALTIME_REPORT_LOOKBACK_DAYS - 1, 'day').startOf('day');
+    const from = dayjs(startDate).isBefore(minDate) ? minDate.format('YYYY-MM-DD') : startDate;
+    if (dayjs(endDate).isBefore(dayjs(from))) {
+      return { accounts: 0, failures: [`区间 ${startDate}~${endDate} 已超出实时报表窗口，跳过`] };
+    }
+
     await this.mapWithConcurrency(ids, 4, async (advertiserId) => {
       try {
         const page = await this.query('account', {
           advertiserId,
-          startDate,
+          startDate: from,
           endDate,
           granularity,
           page: 1,
           pageSize: MAX_PAGE_SIZE,
         });
         if (granularity === 'DAILY') {
-          await this.persistAccountDaily(advertiserId, page.rows, eachDay(startDate, endDate));
+          await this.persistAccountDaily(advertiserId, page.rows, eachDay(from, endDate));
         } else {
-          await this.persistAccountHourly(advertiserId, startDate, page.rows);
+          await this.persistAccountHourly(advertiserId, from, page.rows);
           // 小时行汇总 → 当天日行（实时报表的小时行合计 = 日报，省一次接口调用）
           const day = emptyAcc();
           for (const r of page.rows) addToAcc(day, r);
-          const synthetic = { ...day, statDate: startDate } as unknown as MetricRow;
-          await this.persistAccountDaily(advertiserId, [synthetic], [startDate]);
+          const synthetic = { ...day, statDate: from } as unknown as MetricRow;
+          await this.persistAccountDaily(advertiserId, [synthetic], [from]);
         }
       } catch (err) {
         failures.push(`${advertiserId}：${(err as Error).message}`);

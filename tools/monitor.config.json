@@ -23,8 +23,8 @@
     "advertiserId": "130483618",
     "note": "钉钉表格「盼之电竞信息流投放日报表」，工作表「快手信息流」（按渠道命名，后续接新渠道时新建同名工作表）。daemon 每天 09:35 填昨日（落定值）、23:30 填当日（准实时，次日覆盖更新）。幂等：同日期行覆盖，无则追加"
   },
-  "bidYuan": 5,
-  "bidPayYuan": 100,
+  "bidYuan": 15,
+  "bidPayYuan": 200,
   "totalBudgetYuan": 1000,
   "dailyBudgetYuan": 1000,
   "budgetPlan": {

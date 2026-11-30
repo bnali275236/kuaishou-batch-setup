@@ -66,6 +66,18 @@ export class AppCenterController {
     });
   }
 
+  /** 应用详情（母包，含隐私 ID / 开发者等全字段） */
+  @Get('apps/detail')
+  detail(@Query('advertiserId') advertiserId: string, @Query('packageId') packageId: string) {
+    return this.apps.detail(advertiserId, packageId);
+  }
+
+  /** 编辑 Android 应用 = 应用升级（换 APK；先调 upload/apk 拿 blob_store_key） */
+  @Post('apps/update-android')
+  updateAndroid(@Body() body: Parameters<AppCenterService['updateAndroid']>[0]) {
+    return this.apps.updateAndroid(body);
+  }
+
   /** 创建 Android 应用（APK 必须先上传拿到 blob_store_key） */
   @Post('apps/android')
   createAndroid(@Body() body: Parameters<AppCenterService['createAndroid']>[0]) {

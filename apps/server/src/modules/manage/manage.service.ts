@@ -303,6 +303,7 @@ export class ManageService {
     advertiserId: string,
     unitId: string,
     words: Array<{ word: string; matchType?: number }>,
+    campaignId?: string,
   ): Promise<{ total: number; successCount: number; failed: Array<{ word: string; error?: string }> }> {
     await this.assertWritable(advertiserId);
     const clean = words
@@ -313,14 +314,16 @@ export class ManageService {
       .filter((w) => w.word);
     if (!clean.length) throw new BadRequestException('关键词列表为空');
     if (clean.length > 1000) throw new BadRequestException(`单次最多 1000 个关键词，当前 ${clean.length}`);
+    const body: Record<string, unknown> = {
+      advertiser_id: this.numericId(advertiserId),
+      unit_id: this.numericId(unitId),
+      word_infos: clean,
+    };
+    if (campaignId) body.campaign_id = this.numericId(campaignId); // 平台要求：组挂在计划下时必须带计划 ID，缺了报 600064
     const data = await this.gateway.call<Record<string, unknown>>({
       advertiserId,
       path: MAPI_PATHS.WORD_INFO_CREATE,
-      body: {
-        advertiser_id: this.numericId(advertiserId),
-        unit_id: this.numericId(unitId),
-        word_infos: clean,
-      },
+      body,
       action: 'manage.word.create',
     });
     const successList = Array.isArray(data?.success_list) ? data.success_list : [];
@@ -333,6 +336,68 @@ export class ManageService {
         error: String(w.error_reason || ''),
       })),
     };
+  }
+
+  /**
+   * 搜索广告组关键词列表（v2/word_info/list）。
+   *
+   * 返回 details 原样透传（word_info_id/word/match_type/put_status）。
+   */
+  async listWords(
+    advertiserId: string,
+    unitId: string,
+  ): Promise<Array<Record<string, unknown>>> {
+    const data = await this.gateway.call<Record<string, unknown>>({
+      advertiserId,
+      path: MAPI_PATHS.WORD_INFO_LIST,
+      body: {
+        advertiser_id: this.numericId(advertiserId),
+        unit_id: this.numericId(unitId),
+      },
+      action: 'manage.word.list',
+    });
+    return Array.isArray(data?.details) ? (data.details as Array<Record<string, unknown>>) : [];
+  }
+
+  /**
+   * 搜索广告组批量改关键词投放状态（v2/word_info/update/status）。
+   *
+   * 平台硬约束：word_info_ids 单次 ≤20；put_status 1=投放 2=暂停。
+   * 平台没有删除关键词接口——「删词」等效于暂停（不参竞价，可随时恢复）。
+   * 自动按 20 个一批切分，返回累计成功/失败。
+   */
+  async updateWordStatus(
+    advertiserId: string,
+    wordInfoIds: string[],
+    putStatus: 1 | 2,
+  ): Promise<{ total: number; successCount: number; failed: string[] }> {
+    await this.assertWritable(advertiserId);
+    const ids = [...new Set(wordInfoIds.map((v) => this.numericId(String(v))).filter(Boolean))].slice(0, 1000);
+    if (!ids.length) throw new BadRequestException('关键词 ID 列表为空');
+    let successCount = 0;
+    const failed: string[] = [];
+    for (let i = 0; i < ids.length; i += 20) {
+      const batch = ids.slice(i, i + 20);
+      try {
+        const data = await this.gateway.call<Record<string, unknown>>({
+          advertiserId,
+          path: MAPI_PATHS.WORD_INFO_UPDATE_STATUS,
+          body: {
+            advertiser_id: this.numericId(advertiserId),
+            word_info_ids: batch,
+            put_status: putStatus,
+          },
+          action: 'manage.word.updateStatus',
+        });
+        const ok = Array.isArray(data?.word_info_ids) ? (data.word_info_ids as unknown[]).length : 0;
+        successCount += ok;
+        if (ok < batch.length) for (const id of batch.slice(ok)) failed.push(String(id));
+      } catch (e) {
+        failed.push(...batch.map(String));
+        if (failed.length && (e as Error).message.includes('401000')) break; // 参数类错误直接终止，避免整批白打
+      }
+    }
+    return { total: ids.length, successCount, failed };
   }
 
   /**
@@ -582,6 +647,39 @@ export class ManageService {
       },
       category: 'create',
       action: 'manage.unit.update_schedule',
+    });
+  }
+
+  /**
+   * 组通用字段更新（gw/dsp/unit/update）。
+   *
+   * 平台校验要求更新必带 unit_name + bid_type，这里自动回读补齐；
+   * fields 里放要改的字段（如 target 整体对象——target 是全量替换语义，必须传完整结构）。
+   */
+  async updateUnitFields(
+    advertiserId: string,
+    unitId: string,
+    fields: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    await this.assertWritable(advertiserId);
+    const units = await this.planApi.listUnits(advertiserId, [unitId]);
+    const unit = units[0];
+    if (!unit) throw new Error(`未找到广告组 ${unitId}（可能已被删除）`);
+    if (unit.unit_name == null || unit.bid_type == null) {
+      throw new Error('平台未返回组名称/出价类型，无法安全更新，请稍后重试');
+    }
+    return this.gateway.call<Record<string, unknown>>({
+      advertiserId,
+      path: PLAN_PATHS.UNIT_UPDATE,
+      body: {
+        advertiser_id: this.numericId(advertiserId),
+        unit_id: this.numericId(unitId),
+        unit_name: String(unit.unit_name),
+        bid_type: Number(unit.bid_type),
+        ...fields,
+      },
+      category: 'create',
+      action: 'manage.unit.update_fields',
     });
   }
 

@@ -78,8 +78,33 @@ class UnitCreateDto {
 class WordCreateDto {
   advertiserId!: string;
   unitId!: string;
+  /** 组所属计划 ID（平台 v2/word_info/create 必传，缺了报 600064 计划ID传参错误） */
+  campaignId?: string;
   /** 关键词列表：word ≤20 字，matchType 1 精确 / 2 短语 / 3 广泛（缺省 3） */
   words!: Array<{ word: string; matchType?: number }>;
+}
+
+class WordDeleteDto {
+  advertiserId!: string;
+  unitId!: string;
+  /** 要删除的关键词列表（单词 ≤20 字） */
+  words!: string[];
+}
+
+class UnitUpdateDto {
+  advertiserId!: string;
+  unitId!: string;
+  /** 要更新的字段（target 等全量替换语义的字段必须传完整对象） */
+  fields!: Record<string, unknown>;
+}
+
+class WordStatusDto {
+  advertiserId!: string;
+  /** 关键词 ID 列表（word_info_id，单次内部按 20 个一批切分） */
+  wordInfoIds!: string[];
+  /** 1=投放 2=暂停 */
+  @IsIn([1, 2])
+  putStatus!: 1 | 2;
 }
 
 class RenameDto {
@@ -170,7 +195,23 @@ export class ManageController {
   /** 搜索广告组批量灌关键词（v2/word_info/create，单次 ≤1000 词） */
   @Post('word-create')
   wordCreate(@Body() body: WordCreateDto) {
-    return this.manage.createWords(body.advertiserId, body.unitId, body.words ?? []);
+    return this.manage.createWords(body.advertiserId, body.unitId, body.words ?? [], body.campaignId);
+  }
+
+  /** 搜索广告组关键词列表（v2/word_info/list，用于挑出要下线的词 ID） */
+  @Post('word-list')
+  wordList(@Body() body: WordDeleteDto) {
+    return this.manage.listWords(body.advertiserId, body.unitId);
+  }
+
+  /** 批量改关键词投放状态（v2/word_info/update/status，单次 ≤20 内部自动切批；1=投放 2=暂停） */
+  @Post('word-status')
+  wordStatus(@Body() body: WordStatusDto) {
+    return this.manage.updateWordStatus(body.advertiserId, body.wordInfoIds ?? [], body.putStatus);
+  }  /** 组通用字段更新（unit_name/bid_type 自动补齐；target 为全量替换语义须传完整对象） */
+  @Post('unit-update')
+  unitUpdate(@Body() body: UnitUpdateDto) {
+    return this.manage.updateUnitFields(body.advertiserId, body.unitId, body.fields ?? {});
   }
 
   /** 改计划/组名称 */

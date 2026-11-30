@@ -62,41 +62,53 @@ const api = async (p, body) => {
 
 const f2 = (v) => Math.round(Number(v || 0) * 100) / 100;
 
+/**
+ * 表内是「所有在投账户合计」，不是单户口径。
+ * 2026-11-26 修正：此前按 SHEET.advertiserId 单户（618）取数，多户投放后填出来的行必然偏小。
+ */
+const ACCOUNTS = String(process.env.KS_ACCOUNTS || '130483618,130483619,130483620,130483621,130483622,130483623').split(',');
+
 /** 组一行日报数据；无投放数据返回 null */
 async function buildRow(dateStr) {
-  const r = await api('/api/report/level/account', {
-    advertiserId: SHEET.advertiserId,
-    startDate: dateStr,
-    endDate: dateStr,
-    page: 1,
-    pageSize: 20,
-  });
-  const rows = r.rows || [];
-  const row = rows.find((x) => Number(x.statHour) === 0) || rows.sort((a, b) => Number(b.charge || 0) - Number(a.charge || 0))[0];
-  if (!row || Number(row.charge || 0) === 0 && Number(row.show || 0) === 0) return null;
+  let charge = 0;
+  let show = 0;
+  let bclick = 0;
+  let activation = 0;
+  let payCount = 0;
+  let payCostSum = 0;
+  for (const adv of ACCOUNTS) {
+    const r = await api('/api/report/level/account', {
+      advertiserId: adv,
+      startDate: dateStr,
+      endDate: dateStr,
+      granularity: 'DAILY',
+      page: 1,
+      pageSize: 20,
+    });
+    const rows = r.rows || [];
+    const row = rows.find((x) => Number(x.statHour) === 0) || rows.sort((a, b) => Number(b.charge || 0) - Number(a.charge || 0))[0];
+    if (!row) continue;
+    charge += Number(row.charge || 0);
+    show += Number(row.aclick ?? row.show ?? 0);
+    bclick += Number(row.bclick || 0);
+    activation += Number(row.activation || 0);
+    payCount += Number(row.payCount || 0);
+    payCostSum += Number(row.payCost || 0) * Number(row.payCount || 0);
+  }
+  if (charge === 0 && show === 0) return null;
 
-  const show = Number(row.show || 0);
-  const charge = Number(row.charge || 0);
-  const kds =
-    row.impression1kCost != null && Number(row.impression1kCost) > 0
-      ? Number(row.impression1kCost)
-      : show > 0
-        ? (charge / show) * 1000
-        : 0;
-  const acts = Number(row.bclick || 0);
-  const actRatio = row.actionRatio != null ? Number(row.actionRatio) : acts > 0 && show > 0 ? acts / show : 0;
   return [
     dateStr,
     f2(charge),
     show,
-    f2(kds),
-    acts,
-    (actRatio * 100).toFixed(2) + '%',
+    show > 0 ? f2((charge / show) * 1000) : 0,
+    bclick,
+    (show > 0 ? bclick / show * 100 : 0).toFixed(2) + '%',
     // 「注册」口径 = 激活：我们把注册当激活回传（ocpx180），所以这里取 activation 而非 registerCount
-    Number(row.activation || 0),
-    f2(row.activationCost),
-    Number(row.payCount || 0),
-    f2(row.payCost),
+    activation,
+    f2(activation ? charge / activation : 0),
+    payCount,
+    f2(payCount ? payCostSum / payCount : 0),
   ];
 }
 
@@ -137,6 +149,33 @@ function appendRow(values) {
   return dws(['range', 'update', '--node', SHEET.nodeId, '--sheet-id', SHEET.sheetId, '--range', `A${rowNo}:J${rowNo}`, '--values', JSON.stringify([vals])]);
 }
 
+/**
+ * 按全部日期行重算第 2 行汇总（日期行 = A 列为 YYYY-MM-DD 的行，
+ * 下方的版位小表不会混进来）。行更新后必须调一次，否则汇总会一直挂着旧值。
+ */
+function recomputeSummary() {
+  const r = dws(['range', 'read', '--node', SHEET.nodeId, '--sheet-id', SHEET.sheetId, '--range', 'A1:J200']);
+  const cells = r.cells || [];
+  let charge = 0, show = 0, bclick = 0, act = 0, pay = 0, n = 0;
+  for (const row of cells) {
+    const a = row && row[0] && row[0].value;
+    if (a == null) continue;
+    if (!/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(String(a).trim())) continue;
+    const num = (s) => Number(String(s == null ? '' : s).replace(/,/g, '').replace('%', '')) || 0;
+    charge += num(row[1] && row[1].value);
+    show += num(row[2] && row[2].value);
+    bclick += num(row[4] && row[4].value);
+    act += num(row[6] && row[6].value);
+    pay += num(row[8] && row[8].value);
+    n++;
+  }
+  if (!n) return null;
+  const vals = ['汇总', f2(charge), show, show ? f2((charge / show) * 1000) : 0, bclick,
+    show ? (bclick / show * 100).toFixed(2) + '%' : '0.00%', act, act ? f2(charge / act) : 0, pay, pay ? f2(charge / pay) : 0];
+  const u = dws(['range', 'update', '--node', SHEET.nodeId, '--sheet-id', SHEET.sheetId, '--range', 'A2:J2', '--values', JSON.stringify([vals.map((v) => ({ type: 'text', text: String(v) }))])]);
+  return { ok: !u.__raw, vals };
+}
+
 (async () => {
   if (!SHEET.enabled || !SHEET.nodeId || !SHEET.sheetId) {
     log('dailySheet 未配置或未启用，跳过');
@@ -159,6 +198,8 @@ function appendRow(values) {
     const r = appendRow(row);
     log(`${date} 末尾追加一行 ${r.__raw ? 'FAIL ' + r.__raw : 'OK'}`);
   }
+  const sum = recomputeSummary();
+  if (sum) log(`汇总行重算 ${sum.ok ? 'OK' : 'FAIL'} → ${sum.vals.slice(1).join(' | ')}`);
 })().catch((e) => {
   log(`填表失败：${e.message}`);
   process.exitCode = 1;

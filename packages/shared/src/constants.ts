@@ -119,6 +119,22 @@ export const MAPI_PATHS = {
   REPORT_CREATIVE: '/rest/openapi/v1/report/creative_report',
   REPORT_MATERIAL: '/rest/openapi/v1/report/material_report',
 
+  /* ---------------- 评论区（广告视频评论） ----------------
+   * 2026-11-30 实测：618 账户 comment/list 返回 code 0（6 条评论），字段完整。
+   * 口径限制：只覆盖「广告视频」（投放素材）的评论，账号主页自然流量视频拿不到；
+   * 平台没有「删除评论」，只能屏蔽（shield），且无取消屏蔽接口。
+   */
+  COMMENT_LIST: '/rest/openapi/v1/comment/list',
+  /** 楼中楼：只传 advertiser_id + comment_id（一级评论），返回 root + 二级列表 */
+  COMMENT_TREE: '/rest/openapi/v1/comment/tree',
+  /** 批量回复（reply_list：reply_to_comment_id/photo_id/photo_author_id/reply_to_user_id/reply_content） */
+  COMMENT_REPLY: '/rest/openapi/v1/comment/reply',
+  /** 批量屏蔽（shield_list，单次最多 50 条）—— 单向操作，无解禁接口 */
+  COMMENT_SHIELD: '/rest/openapi/v1/comment/shield',
+  /** 置顶评论 / 取消置顶（comment_id + photo_id） */
+  COMMENT_SET_TOP: '/rest/openapi/v1/comment/setTop',
+  COMMENT_CANCEL_TOP: '/rest/openapi/v1/comment/cancelTop',
+
   // 报表（异步）
   ASYNC_TASK_CREATE: '/rest/openapi/v1/async_task/create',
   ASYNC_TASK_LIST: '/rest/openapi/v1/async_task/list',
@@ -162,6 +178,15 @@ export const MAPI_PATHS = {
   APPCENTER_APP_CREATE_ANDROID: '/rest/openapi/gw/dsp/appcenter/app/create/android',
   /** 创建 iOS 应用：只需 App Store 下载链接（+可选图标） */
   APPCENTER_APP_CREATE_IOS: '/rest/openapi/gw/dsp/appcenter/app/create/ios',
+  /**
+   * 【应用中心】编辑 Android 应用 —— 应用升级（换 APK）走这里，不是 create。
+   * 前置步骤同样是 upload/apk 拿 blob_store_key，然后 package_info 里带上
+   * 原 package_id + 新 blob_store_key；app_info 里带 app_id（其余信息回填原值，
+   * 不传会被平台当清空）。
+   */
+  APPCENTER_APP_UPDATE_ANDROID: '/rest/openapi/gw/dsp/appcenter/app/update/android',
+  /** 【应用中心】获取应用详情（advertiser_id + package_id，仅母包）——升级前回填原信息用 */
+  APPCENTER_APP_DETAIL: '/rest/openapi/gw/dsp/appcenter/app/detail',
   /** 发布应用（审核通过的母包才能发布，发布后 package_id 才能绑定单元） */
   APPCENTER_APP_RELEASE: '/rest/openapi/gw/dsp/appcenter/app/release',
   /** 应用上架（应用商店维度） */
@@ -177,6 +202,10 @@ export const MAPI_PATHS = {
   CREATIVE_CATEGORY_LIST: '/rest/openapi/v1/creative/creative_category/list',
   /** 搜索广告-创建关键词（组创建成功后调用，单组上限 1000 个，词长 ≤20） */
   WORD_INFO_CREATE: '/rest/openapi/v2/word_info/create',
+  /** 搜索广告-关键词列表（advertiser_id + unit_id → details[{word_info_id,word,...}]）。平台无删除接口，下线词=改状态暂停 */
+  WORD_INFO_LIST: '/rest/openapi/v2/word_info/list',
+  /** 搜索广告-改关键词投放状态（word_info_ids 单次 ≤20，put_status 1 投放/2 暂停） */
+  WORD_INFO_UPDATE_STATUS: '/rest/openapi/v2/word_info/update/status',
   VIDEO_UPLOAD: '/rest/openapi/v2/file/ad/video/upload',
   IMAGE_UPLOAD: '/rest/openapi/v2/file/ad/image/upload',
   VIDEO_LIST: '/rest/openapi/v1/file/ad/video/list',
