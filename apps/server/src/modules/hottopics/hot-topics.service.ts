@@ -85,6 +85,10 @@ const POLITICS_KEYWORDS = [
   // 司法与案件通报
   '最高法', '最高检', '公安部', '法院', '检察院', '案情通报', '警方通报',
   '刑拘', '批捕', '开庭', '宣判', '判刑', '死刑', '判决书',
+  // 2026-12-01 补：实测仍能漏过来的时政/领导人/外交类（热榜常客）
+  '总书记', '朱德', '诞辰', '座谈会', '同志', '外交', '对华', '两国', '国旗', '天安门',
+  '石破茂', '高市', '中朝', '访朝', '被判', '死缓', '受贿', '落马', '双开', '副省长',
+  '省委书记', '副书记', '国情', '致电', '贺电', '白皮书',
 ];
 
 /** 标题命中时政黑名单则过滤掉；返回是否被过滤 */
@@ -93,6 +97,60 @@ function isPolitical(title: string): boolean {
 }
 
 export const HOT_PLATFORMS: PlatformDef[] = [
+  {
+    id: 'douyin',
+    name: '抖音热榜',
+    // 实测（2026-12-01）：iesdouyin 的 billboard/word 免登录可用；www.douyin.com 的 web 接口返回空体
+    fetch: async () => {
+      const j = await getJson('https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/', {
+        Referer: 'https://www.douyin.com/',
+      });
+      const list: any[] = j?.word_list ?? [];
+      const items: HotItem[] = list
+        .filter((r) => r?.word)
+        .slice(0, 50)
+        .map((r, i) => ({
+          rank: i + 1,
+          title: String(r.word).trim(),
+          hotValue: fmtHot(Number(r.hot_value)),
+          url: `https://www.douyin.com/search/${encodeURIComponent(String(r.word))}`,
+        }));
+      return { items };
+    },
+  },
+  {
+    id: 'kuaishou',
+    name: '快手热榜',
+    // 实测（2026-12-01）：GraphQL visionHotRank，POST + Referer 必需；hotValue 已是「1130.2万」文本
+    fetch: async () => {
+      const query = `query visionHotRank($page: String) {
+        visionHotRank(page: $page) { result items { id name hotValue } }
+      }`;
+      const res = await fetch('https://www.kuaishou.com/graphql', {
+        method: 'POST',
+        headers: {
+          'User-Agent': UA,
+          'Content-Type': 'application/json',
+          Referer: 'https://www.kuaishou.com/',
+        },
+        body: JSON.stringify({ operationName: 'visionHotRank', query, variables: { page: 'home' } }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const j = (await res.json()) as any;
+      const list: any[] = j?.data?.visionHotRank?.items ?? [];
+      const items: HotItem[] = list
+        .filter((r) => r?.name)
+        .slice(0, 50)
+        .map((r, i) => ({
+          rank: i + 1,
+          title: String(r.name).trim(),
+          hotValue: typeof r.hotValue === 'string' ? r.hotValue.replace('万', ' 万') : null,
+          url: `https://www.kuaishou.com/search/video?searchKey=${encodeURIComponent(String(r.name))}`,
+        }));
+      return { items };
+    },
+  },
   {
     id: 'weibo',
     name: '微博热搜',
@@ -200,6 +258,150 @@ export const HOT_PLATFORMS: PlatformDef[] = [
   },
 ];
 
+/* ---------------- 全网热词：跨平台合并 + 分词 ---------------- */
+
+/** 平台权重：抖音/快手是短视频主战场，权重最高（素材选题更贴） */
+const PLATFORM_WEIGHT: Record<string, number> = {
+  douyin: 1.25,
+  kuaishou: 1.2,
+  weibo: 1,
+  baidu: 1,
+  toutiao: 0.9,
+  bilibili: 0.85,
+  zhihu: 0.8,
+};
+
+/** 行业词典：不灌进去，jieba 会把「王者荣耀」切成「王者/荣耀」 */
+const DOMAIN_WORDS = [
+  '王者荣耀', '和平精英', '英雄联盟', '永劫无间', '三角洲行动', '原神', '崩坏星穹铁道', '绝区零',
+  '金铲铲之战', '云顶之弈', '第五人格', '蛋仔派对', '逆水寒', '暗区突围', '无畏契约', 'CS2',
+  '电竞', '赛事', '联赛', '主播', '直播间', '代练', '陪玩', '开黑', '上分', '新皮肤', '赛季',
+  '版本更新', '联动', '联名', '二次元', '手游', '端游', '外挂', '脚本', '氪金', '抽卡', '星布谷地',
+];
+
+/**
+ * 停用词：只放「出现在几乎每条标题里、单独看没有信息量」的词。
+ * 名词类的通用词（事件/原因/消息）也丢，否则热词榜会被它们占满。
+ */
+const STOPWORDS = new Set([
+  // 虚词 / 高频功能词
+  '什么', '怎么', '为什么', '如何', '哪些', '多少', '这个', '那个', '这些', '那些', '这样', '那样',
+  '这么', '那么', '我们', '你们', '他们', '她们', '自己', '大家', '网友', '现在', '今天', '昨天',
+  '明天', '今年', '去年', '明年', '可以', '已经', '还是', '就是', '不是', '没有', '一起', '一直',
+  '一定', '非常', '特别', '真的', '好像', '可能', '竟然', '直接', '开始', '结束', '进行', '出现',
+  '成为', '引发', '登上', '冲上', '目前', '其中', '首次', '最后', '一个', '一次', '第一', '一个月', '一年',
+  // 新闻套话 / 媒体验证
+  '表示', '回应', '发布', '宣布', '曝光', '官方', '消息', '新闻', '最新', '视频', '现场', '详情',
+  '合集', '完整版', '原因', '事件', '情况', '问题', '时候', '东西', '地方', '事情', '评论', '热搜',
+  '热榜', '全网', '今日', '相关', '记者', '报道', '看点', '热点', '大事', '画面', '通报', '声明',
+  // 通用名词 / 国名地名（单独看没有选题价值）
+  '中国', '世界', '全球', '美国', '日本', '韩国', '印度', '俄罗斯', '英国', '法国', '德国', '外国',
+  '国际', '全国', '国内', '经济', '市场', '增长', '数据', '价格', '信号', '努力', '泡沫', '清洁',
+  '厉害', '前瞻', '亮相', '公开', '姑娘', '女子', '男子', '孩子', '老人', '专家', '医生', '患者',
+  '感染', '死亡', '失联', '失踪', '车祸', '遇难', '涉案', '亿元', '万元', '警方', '嫌犯', '嫌疑人',
+  '调查', '起诉', '比赛', '战胜', '击败', '上涨', '下跌', '涨价',
+  // 2026-12-01 实测补：仍是噪声的通用词/地名/分词碎片
+  '成功', '人类', '阵容', '手机', '名单', '争议', '上线', '医院', '四川', '海南', '泰国', '继承人',
+  '财团', '竹杠', '精疲力竭', '法令', '会友', '国王', '女王', '亿元', '公里',
+  '观众', '游客', '女儿', '儿子', '王子', '巨头', '银行', '对话', '创始人', '河南', '受访',
+  '商务', '商业', '概率', '信息', '激活', '评价', '感染者', '之刃', '爆料', '影视', '系列活动',
+]);
+
+interface TaggedWord {
+  word: string;
+  tag: string;
+}
+
+let cutter: { tag: (s: string, hmm?: boolean) => TaggedWord[] } | null = null;
+let cutterTried = false;
+
+/**
+ * jieba 是原生模块（@node-rs/jieba）。打包到 Electron 时如果原生二进制没跟上，
+ * 这里会抛错 —— 所以用 require 懒加载 + 兜底：拿不到就用 Intl.Segmenter 按词切，
+ * 效果差一点，但页面不会因为缺依赖而崩。
+ */
+function getCutter(): { tag: (s: string, hmm?: boolean) => TaggedWord[] } | null {
+  if (cutterTried) return cutter;
+  cutterTried = true;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { Jieba } = require('@node-rs/jieba');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { dict } = require('@node-rs/jieba/dict');
+    const jb = Jieba.withDict(dict);
+    try {
+      jb.loadDict(Buffer.from(DOMAIN_WORDS.map((w) => `${w} 30000 nz`).join('\n')));
+    } catch {
+      /* 自定义词典加载失败不影响主流程 */
+    }
+    cutter = jb;
+  } catch (e) {
+    console.warn(`[hot-topics] jieba 不可用，退回 Intl.Segmenter：${(e as Error).message}`);
+    cutter = null;
+  }
+  return cutter;
+}
+
+/** 兜底分词：ICU 按词切，没有词性，统一当名词处理 */
+function fallbackTag(text: string): TaggedWord[] {
+  try {
+    const seg = new Intl.Segmenter('zh-CN', { granularity: 'word' });
+    return [...seg.segment(text)]
+      .filter((s) => s.isWordLike)
+      .map((s) => ({ word: s.segment, tag: 'n' }));
+  } catch {
+    return [];
+  }
+}
+
+/** 标题 → 关键词（保名词/形容词，动词只留行业词，丢掉虚词与单字） */
+function tokenize(title: string): string[] {
+  const out: string[] = [];
+  const c = getCutter();
+  for (const w of c ? c.tag(title, true) : fallbackTag(title)) {
+    const t = w.word.trim();
+    if (t.length < 2) continue;
+    if (/^[\d.]+$/.test(t)) continue;
+    if (STOPWORDS.has(t)) continue;
+    if (isPolitical(t)) continue;
+    const tag = w.tag || '';
+    // 动词大多是「击败/亮相/表示」这类没有信息量的，只有行业词（开黑/上分）保留
+    if (!/^(n|a|i|l)/.test(tag) && !DOMAIN_WORDS.includes(t)) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+/** 合并用的标题归一化：去 #、空格、标点，统一小写 */
+function normTitle(s: string): string {
+  return s
+    .replace(/[#＃]/g, '')
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[，。！？、：；""''（）()《》【】\[\]…—\-·,.!?:;"'|/\\]/g, '')
+    .toLowerCase();
+}
+
+export interface HotKeyword {
+  keyword: string;
+  /** 综合分：命中的标题按其平台权重与名次累加 */
+  score: number;
+  /** 出现在哪些平台 */
+  platforms: string[];
+  /** 命中多少个合一条目 */
+  count: number;
+  /** 命中标题样例（最多 3 条） */
+  samples: string[];
+}
+
+export interface HotCluster {
+  title: string;
+  url: string | null;
+  score: number;
+  platforms: Array<{ id: string; rank: number; hotValue: string | null }>;
+  /** 该条目命中的关键词（最多 6 个，供前端高亮） */
+  keywords: string[];
+}
+
 @Injectable()
 export class HotTopicsService {
   private readonly logger = new Logger(HotTopicsService.name);
@@ -306,4 +508,110 @@ export class HotTopicsService {
       })),
     };
   }
+
+  /**
+   * 全网热词看板：
+   *   1. 各平台快照按「归一化标题」合并 —— 同一条热点在微博/抖音/快手都上榜时并成一条；
+   *   2. 合并后按「平台权重 × 名次」算综合分排序；
+   *   3. 用 jieba 对合并标题分词，统计跨条目的高频词，得到「最近在流行什么」。
+   * 只读本地快照，不额外请求平台；分词结果按快照缓存，避免每次刷新页面重算。
+   */
+  async keywordBoard(refresh = false): Promise<{
+    updatedAt: string | null;
+    platforms: Array<{ id: string; name: string; fetchedAt: string | null }>;
+    keywords: HotKeyword[];
+    clusters: HotCluster[];
+  }> {
+    if (refresh) await this.refresh();
+    let rows = await this.prisma.hotTopicItem.findMany({
+      orderBy: [{ platform: 'asc' }, { rank: 'asc' }],
+    });
+    if (rows.length === 0) {
+      await this.refresh();
+      rows = await this.prisma.hotTopicItem.findMany({ orderBy: [{ platform: 'asc' }, { rank: 'asc' }] });
+    }
+
+    const cacheKey = `${rows.length}:${rows[0]?.fetchedAt?.getTime() ?? 0}`;
+    const cached = this.boardCache.get(cacheKey);
+    if (cached) return cached;
+
+    type Row = (typeof rows)[number];
+    const grouped = new Map<string, Row[]>();
+    for (const r of rows) {
+      const key = normTitle(r.title);
+      if (!key) continue;
+      const arr = grouped.get(key) ?? [];
+      arr.push(r);
+      grouped.set(key, arr);
+    }
+
+    const clusters: HotCluster[] = [];
+    for (const list of grouped.values()) {
+      const weightOf = (p: string) => PLATFORM_WEIGHT[p] ?? 0.7;
+      const best = list.reduce((a, b) => (weightOf(b.platform) >= weightOf(a.platform) ? b : a));
+      const score = list.reduce((s, it) => s + weightOf(it.platform) * (1 + 1 / Math.sqrt(it.rank)), 0);
+      const title = list.reduce((a, b) => (b.title.length > a.title.length ? b : a)).title;
+      clusters.push({
+        title,
+        url: best.url ?? null,
+        score: Math.round(score * 100) / 100,
+        platforms: list
+          .map((it) => ({ id: it.platform, rank: it.rank, hotValue: it.hotValue }))
+          .sort((a, b) => a.rank - b.rank),
+        keywords: [],
+      });
+    }
+    clusters.sort((a, b) => b.score - a.score);
+
+    const kw = new Map<
+      string,
+      { score: number; count: number; platforms: Set<string>; samples: string[]; bestRank: number }
+    >();
+    for (const c of clusters) {
+      const tokens = [...new Set(tokenize(c.title))];
+      c.keywords = tokens.slice(0, 6);
+      const bestRank = Math.min(...c.platforms.map((p) => p.rank));
+      // 单条最多贡献 2.2 分：否则同一话题的一堆近似标题会把某个词顶上天
+      const contrib = Math.min(c.score, 2.2);
+      for (const t of tokens) {
+        const e = kw.get(t) ?? { score: 0, count: 0, platforms: new Set<string>(), samples: [], bestRank: 99 };
+        e.score += contrib;
+        e.count += 1;
+        for (const p of c.platforms) e.platforms.add(p.id);
+        e.bestRank = Math.min(e.bestRank, bestRank);
+        if (e.samples.length < 3) e.samples.push(c.title);
+        kw.set(t, e);
+      }
+    }
+
+    const keywords: HotKeyword[] = [...kw.entries()]
+      .map(([keyword, e]) => ({
+        keyword,
+        score: Math.round(e.score * 100) / 100,
+        platforms: [...e.platforms],
+        count: e.count,
+        samples: e.samples,
+      }))
+      // 至少在 2 条不同热点里出现才算热词；只上过一条榜的基本是噪声
+      .filter((k) => k.count >= 2)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 80);
+
+    const latest = rows.reduce<string | null>((acc, r) => {
+      const iso = r.fetchedAt?.toISOString() ?? null;
+      return !acc || (iso && iso > acc) ? iso : acc;
+    }, null);
+
+    const platforms = HOT_PLATFORMS.map((p) => {
+      const hit = rows.find((r) => r.platform === p.id);
+      return { id: p.id, name: p.name, fetchedAt: hit?.fetchedAt?.toISOString() ?? null };
+    });
+
+    const result = { updatedAt: latest, platforms, keywords, clusters: clusters.slice(0, 200) };
+    this.boardCache.clear();
+    this.boardCache.set(cacheKey, result);
+    return result;
+  }
+
+  private boardCache = new Map<string, Awaited<ReturnType<HotTopicsService['keywordBoard']>>>();
 }

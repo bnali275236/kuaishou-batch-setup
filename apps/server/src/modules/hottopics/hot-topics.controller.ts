@@ -16,4 +16,10 @@ export class HotTopicsController {
   refresh() {
     return this.hot.refresh();
   }
+
+  /** 全网热词：跨平台合并 + 分词后的关键词榜（?refresh=1 先重抓再算） */
+  @Get('keywords')
+  keywords(@Query('refresh') refresh?: string) {
+    return this.hot.keywordBoard(refresh === '1');
+  }
 }
