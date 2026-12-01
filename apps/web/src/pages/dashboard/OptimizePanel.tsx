@@ -7,7 +7,6 @@ import {
   Form,
   InputNumber,
   Modal,
-  Radio,
   Segmented,
   Space,
   Switch,
@@ -29,14 +28,22 @@ import { api, explainError } from '../../api/client';
  * ------------------------------------------------------------------------ */
 
 export type OptimizeLevel = 'campaign' | 'unit' | 'creative';
-export type OptimizeMetric = 'activation' | 'conversion' | 'pay';
+/** 投放目标：激活 / 注册 / 付费（对应平台 ocpx_action_type 180 / 396 / 190） */
+export type OptimizeTarget = 'activation' | 'register' | 'pay';
+
+export interface TargetRule {
+  enabled: boolean;
+  wasteChargeYuan: number;
+  highCostChargeYuan: number;
+  minConv: number;
+  maxCostYuan: number;
+}
 
 export interface OptimizeRules {
   levels: { campaign: boolean; unit: boolean; creative: boolean };
   days: 1 | 3 | 7;
-  metric: OptimizeMetric;
-  waste: { enabled: boolean; chargeYuan: number };
-  highCost: { enabled: boolean; chargeYuan: number; maxCostYuan: number; minConv: number };
+  /** 每个投放目标一套关闭条件 */
+  targets: Record<OptimizeTarget, TargetRule>;
   onlyRunning: boolean;
   respectExempt: boolean;
 }
@@ -51,6 +58,8 @@ interface OptimizeCandidate {
   campaignName: string | null;
   unitId: string | null;
   putStatus: number;
+  target: OptimizeTarget | 'other';
+  targetLabel: string;
   charge: number;
   conv: number;
   cost: number;
@@ -62,10 +71,10 @@ interface PreviewResult {
   rules: OptimizeRules;
   startDate: string;
   endDate: string;
-  metricLabel: string;
   candidates: OptimizeCandidate[];
   scanned: Record<OptimizeLevel, number>;
   skippedReadOnly: number;
+  skippedByTarget: Record<OptimizeTarget | 'other', number>;
   failures: Array<{ advertiserId: string; accountName: string | null; message: string }>;
   tookMs: number;
 }
@@ -99,11 +108,20 @@ const LEVEL_COLOR: Record<OptimizeLevel, string> = {
 
 const keyOf = (c: OptimizeCandidate) => `${c.advertiserId}-${c.level}-${c.id}`;
 
-const METRIC_LABEL: Record<OptimizeMetric, string> = {
+const TARGET_LABEL: Record<OptimizeTarget, string> = {
   activation: '激活',
-  conversion: '转化数',
-  pay: '付费次数',
+  register: '注册',
+  pay: '付费',
 };
+
+const TARGET_COLOR: Record<OptimizeTarget | 'other', string> = {
+  activation: 'blue',
+  register: 'cyan',
+  pay: 'gold',
+  other: 'default',
+};
+
+const TARGETS: OptimizeTarget[] = ['activation', 'register', 'pay'];
 
 const DAYS_LABEL: Record<number, string> = { 1: '今天', 3: '近 3 天', 7: '近 7 天' };
 
@@ -206,6 +224,10 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
     try {
       values = await form.validateFields();
     } catch {
+      return;
+    }
+    if (!TARGETS.some((t) => values.targets?.[t]?.enabled)) {
+      message.warning('至少启用一个投放目标（激活 / 注册 / 付费），否则没有可优化的对象');
       return;
     }
     setSaving(true);
@@ -374,6 +396,16 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
         ),
       },
       {
+        title: '目标',
+        dataIndex: 'targetLabel',
+        width: 76,
+        render: (v: string, r) => (
+          <Tag color={TARGET_COLOR[r.target] ?? 'default'} style={{ marginInlineEnd: 0 }}>
+            {v}
+          </Tag>
+        ),
+      },
+      {
         title: '消耗',
         dataIndex: 'charge',
         width: 96,
@@ -384,10 +416,11 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
       {
         title: '转化',
         dataIndex: 'conv',
-        width: 92,
+        width: 110,
         align: 'right',
         render: (v: number, r) => (
           <Space size={2}>
+            <span style={{ color: '#8c8c8c', fontSize: 11 }}>{r.targetLabel}</span>
             {r.conv === 0 ? <span style={{ color: '#cf1322' }}>0</span> : v}
             {r.conv > 0 && r.conv < 3 && (
               <Tooltip title="样本很少，建议再看一天，或把「转化数 ≥」调高">
@@ -669,25 +702,30 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
                 </Typography.Text>
               )}
             </Line>
-            <Line label="数据区间">
-              {DAYS_LABEL[rules.days] ?? `近 ${rules.days} 天`} · 口径 {METRIC_LABEL[rules.metric]}
-            </Line>
+            <Line label="数据区间">{DAYS_LABEL[rules.days] ?? `近 ${rules.days} 天`}</Line>
             <Line label="优化层级">
               {(['campaign', 'unit', 'creative'] as const)
                 .filter((k) => rules.levels[k])
                 .map((k) => LEVEL_LABEL[k])
                 .join(' / ') || <span style={{ color: '#cf1322' }}>未选择</span>}
             </Line>
-            <Line label="规则">
+            <Line label="目标规则">
               <div>
-                <div>
-                  {rules.waste.enabled ? '✓' : '✗'} 空耗：消耗 ≥ {rules.waste.chargeYuan} 元 且 转化数为 0
-                </div>
-                <div>
-                  {rules.highCost.enabled ? '✓' : '✗'} 成本过高：消耗 ≥ {rules.highCost.chargeYuan} 元 且{' '}
-                  {METRIC_LABEL[rules.metric]} ≥ {rules.highCost.minConv} 个 且 单体成本 ≥{' '}
-                  {rules.highCost.maxCostYuan} 元
-                </div>
+                {TARGETS.filter((t) => rules.targets[t].enabled).map((t) => {
+                  const r = rules.targets[t];
+                  return (
+                    <div key={t}>
+                      <Tag color={TARGET_COLOR[t]} style={{ marginInlineEnd: 6 }}>
+                        {TARGET_LABEL[t]}
+                      </Tag>
+                      空耗 ≥ {r.wasteChargeYuan} 元且{TARGET_LABEL[t]} 0 ｜ 成本过高 ≥ {r.highCostChargeYuan} 元 且{' '}
+                      {TARGET_LABEL[t]} ≥ {r.minConv} 个 且 成本 ≥ {r.maxCostYuan} 元
+                    </div>
+                  );
+                })}
+                {TARGETS.every((t) => !rules.targets[t].enabled) && (
+                  <span style={{ color: '#cf1322' }}>没有启用任何投放目标，扫描不会有结果</span>
+                )}
               </div>
             </Line>
             <Line label="保护">
@@ -746,12 +784,49 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
             />
           </Form.Item>
 
-          <Form.Item label="转化口径" name="metric" tooltip="「空耗」= 该口径为 0；「成本过高」= 消耗 ÷ 该口径 ≥ 阈值">
-            <Radio.Group optionType="button" buttonStyle="solid">
-              <Radio.Button value="activation">激活</Radio.Button>
-              <Radio.Button value="conversion">转化数</Radio.Button>
-              <Radio.Button value="pay">付费次数</Radio.Button>
-            </Radio.Group>
+          <Form.Item label="投放目标" tooltip="按组的转化目标分别判定：激活目标看激活数、注册目标看注册数、付费目标看付费数（平台 ocpx_action_type 180/396/190）">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {TARGETS.map((t) => (
+                <div
+                  key={t}
+                  style={{
+                    border: '1px solid rgba(140,140,140,.18)',
+                    borderRadius: 8,
+                    padding: '8px 10px',
+                  }}
+                >
+                  <Space size={8} align="baseline" style={{ marginBottom: 6 }}>
+                    <Form.Item name={['targets', t, 'enabled']} valuePropName="checked" noStyle>
+                      <Switch size="small" />
+                    </Form.Item>
+                    <Tag color={TARGET_COLOR[t]} style={{ marginInlineEnd: 0 }}>
+                      {TARGET_LABEL[t]}目标
+                    </Tag>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      空耗：消耗达标且{TARGET_LABEL[t]}数为 0
+                    </Typography.Text>
+                  </Space>
+                  <Space align="baseline" size={6} wrap style={{ fontSize: 13 }}>
+                    <span>空耗：消耗 ≥</span>
+                    <Form.Item name={['targets', t, 'wasteChargeYuan']} noStyle>
+                      <InputNumber min={0} step={10} style={{ width: 92 }} addonAfter="元" disabled={false} />
+                    </Form.Item>
+                    <span style={{ marginLeft: 10 }}>成本过高：消耗 ≥</span>
+                    <Form.Item name={['targets', t, 'highCostChargeYuan']} noStyle>
+                      <InputNumber min={0} step={10} style={{ width: 92 }} addonAfter="元" />
+                    </Form.Item>
+                    <span>且{TARGET_LABEL[t]} ≥</span>
+                    <Form.Item name={['targets', t, 'minConv']} noStyle>
+                      <InputNumber min={1} step={1} style={{ width: 66 }} addonAfter="个" />
+                    </Form.Item>
+                    <span>且成本 ≥</span>
+                    <Form.Item name={['targets', t, 'maxCostYuan']} noStyle>
+                      <InputNumber min={0} step={5} style={{ width: 86 }} addonAfter="元" />
+                    </Form.Item>
+                  </Space>
+                </div>
+              ))}
+            </div>
           </Form.Item>
 
           <Form.Item
@@ -777,40 +852,8 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
           </Form.Item>
 
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            规则一：空耗
+            没启用的目标不参与扫描（例如只想管付费户，就关掉激活/注册）；表单、线索等其他目标一律不碰。
           </Typography.Text>
-          <Space align="baseline" style={{ display: 'flex', margin: '6px 0 14px' }} size={8} wrap>
-            <Form.Item name={['waste', 'enabled']} valuePropName="checked" noStyle>
-              <Switch size="small" />
-            </Form.Item>
-            <span style={{ fontSize: 13 }}>消耗 ≥</span>
-            <Form.Item name={['waste', 'chargeYuan']} noStyle>
-              <InputNumber min={0} step={10} style={{ width: 96 }} addonAfter="元" />
-            </Form.Item>
-            <span style={{ fontSize: 13 }}>且转化数为 0 → 暂停</span>
-          </Space>
-
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            规则二：成本过高
-          </Typography.Text>
-          <Space align="baseline" style={{ display: 'flex', margin: '6px 0 14px' }} size={8} wrap>
-            <Form.Item name={['highCost', 'enabled']} valuePropName="checked" noStyle>
-              <Switch size="small" />
-            </Form.Item>
-            <span style={{ fontSize: 13 }}>消耗 ≥</span>
-            <Form.Item name={['highCost', 'chargeYuan']} noStyle>
-              <InputNumber min={0} step={10} style={{ width: 96 }} addonAfter="元" />
-            </Form.Item>
-            <span style={{ fontSize: 13 }}>且转化数 ≥</span>
-            <Form.Item name={['highCost', 'minConv']} noStyle>
-              <InputNumber min={1} step={1} style={{ width: 70 }} addonAfter="个" />
-            </Form.Item>
-            <span style={{ fontSize: 13 }}>且单体成本 ≥</span>
-            <Form.Item name={['highCost', 'maxCostYuan']} noStyle>
-              <InputNumber min={0} step={1} style={{ width: 90 }} addonAfter="元" />
-            </Form.Item>
-            <span style={{ fontSize: 13 }}>→ 暂停</span>
-          </Space>
 
           <Space direction="vertical" size={6}>
             <Space size={8}>
@@ -884,10 +927,26 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
           <>
             <Space size={6} wrap style={{ marginBottom: 8 }}>
               <Tag>区间 {preview.startDate} ~ {preview.endDate}</Tag>
-              <Tag>口径 {preview.metricLabel}</Tag>
+              {TARGETS.filter((t) => preview.rules.targets[t].enabled).map((t) => (
+                <Tag key={t} color={TARGET_COLOR[t]}>
+                  {TARGET_LABEL[t]}目标
+                </Tag>
+              ))}
               <Tag>扫描 计划 {preview.scanned.campaign} · 组 {preview.scanned.unit} · 创意 {preview.scanned.creative}</Tag>
               <Tag color={preview.candidates.length ? 'red' : 'green'}>命中 {preview.candidates.length}</Tag>
               <Tag>计划 {grouped.campaign} · 组 {grouped.unit} · 创意 {grouped.creative}</Tag>
+              {(() => {
+                const sk = preview.skippedByTarget;
+                const off = sk.activation + sk.register + sk.pay;
+                if (off === 0 && sk.other === 0) return null;
+                return (
+                  <Tooltip title="没启用的目标不参与判定；表单/线索等其他目标按设计一律不碰">
+                    <Tag>
+                      未参与 {off + sk.other}（未启用目标 {off} · 其他目标 {sk.other}）
+                    </Tag>
+                  </Tooltip>
+                );
+              })()}
               {preview.skippedReadOnly > 0 && (
                 <Tooltip title="代投白名单账户只读，不参与任何调整">
                   <Tag color="orange">跳过只读账户 {preview.skippedReadOnly}</Tag>
