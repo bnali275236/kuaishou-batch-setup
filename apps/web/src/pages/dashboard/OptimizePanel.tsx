@@ -5,7 +5,6 @@ import {
   Button,
   Checkbox,
   Form,
-  Input,
   InputNumber,
   Modal,
   Radio,
@@ -147,7 +146,6 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
   const [emgConfirmOpen, setEmgConfirmOpen] = useState(false);
   const [emgData, setEmgData] = useState<EmergencyPreview | null>(null);
   const [emgChecked, setEmgChecked] = useState<string[]>([]);
-  const [emgText, setEmgText] = useState('');
   const [emgApplying, setEmgApplying] = useState(false);
 
   /* 规则懒加载：首次点按钮时才取，避免进页面就多一个请求 */
@@ -284,7 +282,6 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
       const r = await api.post<EmergencyPreview>('/api/optimize/emergency-preview', { advertiserIds });
       setEmgData(r);
       setEmgChecked(r.rows.map(emgKey));
-      setEmgText('');
       setEmgListOpen(true);
     } catch (err) {
       message.error(explainError(err));
@@ -311,7 +308,6 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
       const fails = r.results.filter((x) => !x.ok);
       setEmgConfirmOpen(false);
       setEmgListOpen(false);
-      setEmgText('');
       if (fails.length === 0) {
         message.success(`已暂停 ${r.paused} 个计划`);
       } else {
@@ -465,9 +461,9 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
         width: 110,
         render: (_, r) =>
           r.exempt ? (
-            <Tooltip title="巡检豁免名单里的计划（如定时投放）。紧急暂停不看这个名单，勾了照样会停">
+            <Tooltip title="巡检豁免清单里的计划（你特意暂停、不让每小时巡检自动重开的那批）。紧急暂停不认这个清单，勾了照样会停">
               <Tag color="orange" style={{ marginInlineEnd: 0 }}>
-                豁免名单
+                巡检豁免
               </Tag>
             </Tooltip>
           ) : (
@@ -525,10 +521,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
               danger
               type="primary"
               disabled={emgPicked.length === 0}
-              onClick={() => {
-                setEmgText('');
-                setEmgConfirmOpen(true);
-              }}
+              onClick={() => setEmgConfirmOpen(true)}
             >
               下一步（{emgPicked.length}）→
             </Button>
@@ -554,7 +547,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
               <Tag>扫描范围 {advertiserIds.length} 个账户</Tag>
               <Tag color={emgData.rows.length ? 'red' : 'green'}>在投计划 {emgData.rows.length}</Tag>
               {emgData.rows.some((r) => r.exempt) && (
-                <Tag color="orange">其中豁免名单 {emgData.rows.filter((r) => r.exempt).length}</Tag>
+                <Tag color="orange">其中巡检豁免 {emgData.rows.filter((r) => r.exempt).length}</Tag>
               )}
               {emgData.skippedReadOnly > 0 && <Tag color="orange">跳过只读账户 {emgData.skippedReadOnly}</Tag>}
               <span style={{ fontSize: 12, color: '#8c8c8c' }}>耗时 {(emgData.tookMs / 1000).toFixed(1)}s</span>
@@ -606,7 +599,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
         )}
       </Modal>
 
-      {/* ---------------- 紧急暂停 · 第 2 步：键入确认 ---------------- */}
+      {/* ---------------- 紧急暂停 · 第 2 步：再确认一次 ---------------- */}
       <Modal
         open={emgConfirmOpen}
         title="一键紧急暂停 · 第 2 步 / 共 2 步：二次确认"
@@ -615,14 +608,8 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
         footer={
           <Space>
             <Button onClick={() => setEmgConfirmOpen(false)}>返回上一步</Button>
-            <Button
-              danger
-              type="primary"
-              loading={emgApplying}
-              disabled={emgText.trim() !== '暂停'}
-              onClick={() => void applyEmergency()}
-            >
-              我确认，立即暂停 {emgPicked.length} 个计划
+            <Button danger type="primary" loading={emgApplying} onClick={() => void applyEmergency()}>
+              确认暂停 {emgPicked.length} 个计划
             </Button>
           </Space>
         }
@@ -638,18 +625,15 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
             </span>
           }
         />
-        <div style={{ marginTop: 14, fontSize: 13 }}>
-          请在下面输入 <b>暂停</b> 两个字以确认：
+        <div style={{ marginTop: 12, fontSize: 13, color: '#8c8c8c' }}>将暂停：</div>
+        <div style={{ marginTop: 4, maxHeight: 150, overflow: 'auto', fontSize: 13, lineHeight: 1.7 }}>
+          {emgPicked.slice(0, 12).map((c) => (
+            <div key={emgKey(c)}>
+              {c.accountName ?? c.advertiserId} · {c.campaignName ?? c.campaignId}
+            </div>
+          ))}
+          {emgPicked.length > 12 && <div style={{ color: '#8c8c8c' }}>… 等共 {emgPicked.length} 个</div>}
         </div>
-        <Input
-          style={{ marginTop: 6 }}
-          value={emgText}
-          placeholder="暂停"
-          onChange={(e) => setEmgText(e.target.value)}
-          onPressEnter={() => {
-            if (emgText.trim() === '暂停') void applyEmergency();
-          }}
-        />
       </Modal>
 
       {/* ---------------- 点击后先确认，再扫描 ---------------- */}
@@ -707,7 +691,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
               </div>
             </Line>
             <Line label="保护">
-              {[rules.onlyRunning ? '只处理投放中的' : null, rules.respectExempt ? '跳过豁免名单' : null]
+              {[rules.onlyRunning ? '只处理投放中的' : null, rules.respectExempt ? '跳过巡检豁免' : null]
                 .filter(Boolean)
                 .join(' · ') || '无'}
             </Line>
@@ -839,7 +823,13 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
               <Form.Item name="respectExempt" valuePropName="checked" noStyle>
                 <Switch size="small" />
               </Form.Item>
-              <span style={{ fontSize: 13 }}>跳过「豁免名单」里的计划（.runtime/pause-exempt.json）</span>
+              <span style={{ fontSize: 13 }}>
+                跳过「巡检豁免」清单
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {' '}
+                  —— 你特意暂停、不让每小时巡检自动重开的那批计划（.runtime/pause-exempt.json）
+                </Typography.Text>
+              </span>
             </Space>
           </Space>
 
