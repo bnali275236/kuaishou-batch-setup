@@ -77,12 +77,15 @@ interface CommentRow {
   shieldType: number;
   isTop: boolean;
   emotionUrl: string | null;
+  /** 我们自己（视频所属快手号）发出的回复 —— 列表里已由服务端剔除，楼中楼里作回看用 */
+  isSelf?: boolean;
 }
 
 interface CommentListResult {
   rows: CommentRow[];
   total: number;
   truncated: boolean;
+  selfFiltered?: number;
   failures: Array<{ advertiserId: string; accountName: string | null; message: string }>;
   fetchedAt: string;
 }
@@ -184,7 +187,8 @@ export default function CommentCenterPage() {
     staleTime: 30_000,
   });
 
-  const rows = data?.rows ?? [];
+  // 兜底再剔一遍「我们自己发的回复」：老后端 / 缓存数据里可能还带着
+  const rows = useMemo(() => (data?.rows ?? []).filter((r) => !r.isSelf), [data]);
   const stats = useMemo(
     () => ({
       total: rows.length,
@@ -877,6 +881,12 @@ export default function CommentCenterPage() {
         </Typography.Text>
       )}
 
+      {Boolean(data?.selfFiltered) && (
+        <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+          已自动过滤 {data!.selfFiltered} 条本账号发出的回复（自己回自己的不用处理，楼中楼里可回看）。
+        </Typography.Text>
+      )}
+
       {/* 批量操作工具条：勾选后出现 */}
       {selectedRows.length > 0 && (
         <div
@@ -1063,31 +1073,38 @@ export default function CommentCenterPage() {
                 >
                   <div style={{ fontSize: 12, color: 'rgba(128,128,128,.95)', marginBottom: 2 }}>
                     {row.nickname || '匿名用户'} · {timeText(row.postTime)}
+                    {row.isSelf && <Tag style={{ marginLeft: 6 }} color="purple">我的回复</Tag>}
                     {row.isTop && <Tag style={{ marginLeft: 6 }} color="blue">置顶</Tag>}
                     {row.shieldStatus === 2 && <Tag style={{ marginLeft: 6 }}>已屏蔽</Tag>}
                   </div>
                   <div style={{ fontSize: 13, marginBottom: 6, wordBreak: 'break-word' }}>
                     {row.content || '[无文字内容]'}
                   </div>
-                  <Space size={4}>
-                    <Button size="small" type="link" disabled={readOnly} onClick={() => openReply(thread!, row)}>
-                      回复这条
-                    </Button>
-                    <Button
-                      size="small"
-                      type="link"
-                      danger
-                      disabled={readOnly || row.shieldStatus === 2}
-                      onClick={() => doShield(row)}
-                    >
-                      屏蔽
-                    </Button>
-                    {idx === 0 && (
-                      <Button size="small" type="link" disabled={readOnly} onClick={() => void doTop(row)}>
-                        {row.isTop ? '取消置顶' : '置顶'}
+                  {row.isSelf ? (
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      本账号发出的回复，无需再处理
+                    </Typography.Text>
+                  ) : (
+                    <Space size={4}>
+                      <Button size="small" type="link" disabled={readOnly} onClick={() => openReply(thread!, row)}>
+                        回复这条
                       </Button>
-                    )}
-                  </Space>
+                      <Button
+                        size="small"
+                        type="link"
+                        danger
+                        disabled={readOnly || row.shieldStatus === 2}
+                        onClick={() => doShield(row)}
+                      >
+                        屏蔽
+                      </Button>
+                      {idx === 0 && (
+                        <Button size="small" type="link" disabled={readOnly} onClick={() => void doTop(row)}>
+                          {row.isTop ? '取消置顶' : '置顶'}
+                        </Button>
+                      )}
+                    </Space>
+                  )}
                 </div>
               );
             })}

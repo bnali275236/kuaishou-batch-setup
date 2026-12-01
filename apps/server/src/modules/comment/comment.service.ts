@@ -11,6 +11,10 @@ import { PrismaService } from '../../prisma/prisma.service';
  * - **只覆盖广告视频**（投放素材）的评论，账号主页自然流量视频拿不到
  * - 没有「删除评论」，只有「屏蔽」，且无取消屏蔽接口 —— 屏蔽是单向的
  * - 列表按单账户查询，多账户在服务层扇出后合并排序
+ * - **我们发出的回复会作为二级评论出现在 list 里**（comment_author_id == photo_author_id）。
+ *   平台对一级评论的 reply_status 会正确置为 2（已回复），但那条回复本身 reply_status 仍是 1，
+ *   所以不过滤会把「未回复」数量刷高、还会出现「自己回复自己」的荒唐效果。列表统一剔除，
+ *   楼中楼（tree）保留并打 isSelf 标记，用来回看我们说过什么。
  */
 
 /**
@@ -68,6 +72,12 @@ export interface CommentRow {
   shieldType: number;
   isTop: boolean;
   emotionUrl: string | null;
+  /**
+   * 这条评论是不是「我们自己（视频所属快手号）」发的 —— 即我们回复别人后，
+   * 平台会把回复也当作一条二级评论返回（comment_author_id == photo_author_id）。
+   * 列表里必须剔掉，否则「未回复」数被自己的回复撑高、还得回复自己。
+   */
+  isSelf: boolean;
 }
 
 export interface CommentListResult {
@@ -75,6 +85,8 @@ export interface CommentListResult {
   /** 平台侧各账户 total_count 之和（可能大于 rows.length，说明被 PER_ACCOUNT_CAP 截断） */
   total: number;
   truncated: boolean;
+  /** 被剔除的「本账号自己发的回复」条数（去重后），前端用来解释数字差异 */
+  selfFiltered: number;
   failures: Array<{ advertiserId: string; accountName: string | null; message: string }>;
   fetchedAt: string;
 }
@@ -130,6 +142,8 @@ export class CommentService {
     const failures: CommentListResult['failures'] = [];
     /** key = comment_id —— 同一快手号下同一评论只会有一条，跨账户重复出现要合并 */
     const merged = new Map<string, CommentRow>();
+    /** 本账号自己发的回复（comment_author_id == photo_author_id）：列表里一律剔除 */
+    const selfIds = new Set<string>();
     let truncated = false;
 
     const bodyBase: Record<string, unknown> = {};
@@ -168,6 +182,12 @@ export class CommentService {
             const count = data?.total_count ?? details.length;
             for (const d of details) {
               const row = this.toRow(advertiserId, nameOf.get(advertiserId) ?? null, d);
+              // 自己回自己的不算待维护评论：平台把我们发出的回复也当二级评论返回，
+              // 不去掉会导致「未回复」虚高、并且让人以为要回复自己。
+              if (row.isSelf) {
+                selfIds.add(row.commentId);
+                continue;
+              }
               const hit = merged.get(row.commentId);
               if (hit) {
                 if (!hit.advertiserIds.includes(advertiserId)) {
@@ -200,7 +220,14 @@ export class CommentService {
       }
     }
     rows.sort((a, b) => b.postTime - a.postTime);
-    return { rows, total: rows.length, truncated, failures, fetchedAt: new Date().toISOString() };
+    return {
+      rows,
+      total: rows.length,
+      truncated,
+      selfFiltered: selfIds.size,
+      failures,
+      fetchedAt: new Date().toISOString(),
+    };
   }
 
   /** 楼中楼：一级评论 + 其下二级回复 */
@@ -417,6 +444,8 @@ export class CommentService {
    */
   private toRow(advertiserId: string, accountName: string | null, d: Record<string, unknown>): CommentRow {
     const s = (v: unknown) => (v === undefined || v === null ? '' : String(v));
+    const authorId = s(d.comment_author_id);
+    const photoAuthorId = s(d.photo_author_id);
     return {
       advertiserId,
       accountName,
@@ -424,12 +453,14 @@ export class CommentService {
       accountNames: [accountName ?? advertiserId],
       commentId: s(d.comment_id),
       rootCommentId: s(d.root_comment_id),
-      authorId: s(d.comment_author_id),
+      authorId,
       nickname: s(d.nickname ?? d.nick_name),
       content: s(d.comment_content),
       photoId: s(d.photo_id),
       photoName: d.photo_name ? String(d.photo_name) : null,
-      photoAuthorId: s(d.photo_author_id),
+      photoAuthorId,
+      // 评论作者 == 视频作者 → 我们自己发的（官方号回复）
+      isSelf: Boolean(authorId) && authorId === photoAuthorId,
       level: Number(d.comment_level ?? 1),
       favNum: Number(d.fav_num ?? 0),
       postTime: Number(d.post_time ?? 0),
