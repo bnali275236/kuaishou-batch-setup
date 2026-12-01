@@ -5,6 +5,7 @@ import {
   CommentOutlined,
   DashboardOutlined,
   FireOutlined,
+  QuestionCircleOutlined,
   SettingOutlined,
   TeamOutlined,
   UnorderedListOutlined,
@@ -18,6 +19,7 @@ import { api } from './api/client';
 import ShareGate from './components/ShareGate';
 import AccountsPage from './pages/AccountsPage';
 import AppCenterPage from './pages/AppCenterPage';
+import AskPage from './pages/AskPage';
 import CommentCenterPage from './pages/CommentCenterPage';
 import DashboardPage from './pages/DashboardPage';
 import HotTopicsPage from './pages/HotTopicsPage';
@@ -62,7 +64,7 @@ function Shell() {
 
   const selected = location.pathname.startsWith('/setup')
     ? '/setup'
-    : ['/dashboard', '/materials', '/comments', '/plan', '/appcenter', '/tasks', '/accounts', '/hot'].find((k) =>
+    : ['/dashboard', '/materials', '/comments', '/plan', '/appcenter', '/tasks', '/accounts', '/hot', '/ask'].find((k) =>
         location.pathname.startsWith(k),
       ) ?? '/dashboard';
   const needReauth = health?.accounts.grantNeedReauth ?? 0;
@@ -77,6 +79,7 @@ function Shell() {
     { key: '/tasks', icon: <UnorderedListOutlined />, label: t('tasks') },
     { key: '/accounts', icon: <TeamOutlined />, label: t('accounts') },
     { key: '/hot', icon: <FireOutlined />, label: t('hot') },
+    { key: '/ask', icon: <QuestionCircleOutlined />, label: t('ask') },
   ];
 
   return (
@@ -179,6 +182,7 @@ function Shell() {
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/accounts" element={<AccountsPage />} />
               <Route path="/hot" element={<HotTopicsPage />} />
+              <Route path="/ask" element={<AskPage />} />
               <Route path="/setup" element={<SetupPage />} />
             </Routes>
           </Content>

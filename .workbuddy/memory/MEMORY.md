@@ -67,6 +67,12 @@ vite emptyOutDir 关掉、由 stage.js `pruneUnreferencedAssets()` 清（须扫�
 - ⚠️ `app/list` 的 `list_type` **必填**（省了报 401000「list_type 填写有误」）；「全部」要并发查 1 自有 + 2 共享再按 package_id 去重。资产口径是 `app/list`，创编口径才是 `app/release/list`（只含已发布）。
 - 写操作统一 `assertWritable()`：代投白名单账户禁止上传/创建。
 
+## 平台口径查询（2026-12-01）
+左侧菜单「口径查询」`/ask`：前端 `apps/web/src/pages/AskPage.tsx` + 极简 md 渲染 `components/MiniMarkdown.tsx`；后端模块 `modules/qingsong`（controller `/api/qingsong/{status,key,ask}`）→ 转发青松知识库 `POST ad.e.kuaishou.com/rest/dsp/portal/jarvis/skill/chat`（Bearer app-key，req_type=KNOWLEDGE_CHAT，skill=qingsong_ads_qa，90s 超时）。
+app-key 三级读取：`ADS_QA_APP_KEY` → `<DATA_DIR>/qingsong.json`（页面「配置密钥」写入，mode 600）→ `~/.codex/kuaishou-ads-qingsong-skills/config.json`（skill 默认位置，当前 source=skill）。
+⚠️ 只做知识问答：拿不到账户数据、不能改计划、不走 MAPI 配额。CLI 等价入口 `node tools/ask-qs.cjs "问题"`。
+实测口径（可直接引用）：素材 1080p / 码率≥1000kbps / 帧率≥20fps / 音频≥64kbps / 5s~10min；scene_id 1优选 6上下滑大屏 7双列（信息流）/ 5联盟 10联盟场景 24激励视频 27开屏 39搜索；人群包定向覆盖建议≥3000万、带包出价上浮 10~20%、在投单元≥10 且素材≥10。
+
 ## 待确认
 告警通道（P2 用）：企微 / 飞书 / 邮件；素材看板 6 个月回溯方案已定未实施。
 
@@ -91,6 +97,8 @@ vite emptyOutDir 关掉、由 stage.js `pruneUnreferencedAssets()` 清（须扫�
 ## 年龄定向（2026-11-26 实测纠错）
 `ages_range_v2`（12 档 String[]）才是细分年龄：18=18-23 / 24=24-30 / **31=31-35** / 36=36-40 / 41=41-45 / 46=46-49 / 50 / 55 / 60 / 65 / 70 / 75=75-100。要 18-35 就传 `['18','24','31']`。老的 `ages_range` 只有 5 档（31=31-40），拿不到 35 断点。`age_v2={min,max}` 可自定义区间（max-min≥5、18≤min≤75）但与 ages_range_v2 互斥且精准度低。清定向字段必须显式传 null（缺省=平台保留原值）。
 ⚠️ **搜索广告不支持年龄定向**：UNIT 创建报 401000「搜索广告仅白名单用户支持定向年龄」，需渠道加白。凡是「搜索户 + 年龄」的需求先确认这一点。
+⚠️ **搜索词审核（2026-11-30 实测）**：官方枚举 status 101删/102审核失败/103审核中/104暂停/105投放中/106待送审；review_status 1审核中/2通过/3未通过/7待送审。**「代练/陪玩」类通用词必被拒**（valorant代练、无畏契约陪玩、三角洲行动代练…），只有「XX电竞」品牌词能过 → 搜索户灌词后必查 status=102 占比，否则会把流量削到只剩品牌词而误判成「拒审/无素材」。官方另明确**搜索广告建议不设人群包定向**（主动搜索意图），词+人群包双重收窄会直接零曝光。
+⚠️ **组 status 语义**：`status=20` 且 `review_detail="投放中"` 是**正常在线**；`status=1` 反而是「广告计划已暂停」导致的失效。别把 20 当拒审（拒审要看创意 `reject_video_snapshot` / 词 `status=102`）。
 
 ## 数据推送（2026-11-27 用户拍板）
 **所有推送默认发到钉钉私人小群**（monitor.config.json 的 `dingtalk.groupId`，群名「盼之电竞监控日报群」，1 人私群），不要再问。

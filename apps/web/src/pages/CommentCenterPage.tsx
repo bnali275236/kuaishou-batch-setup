@@ -5,6 +5,8 @@ import {
   PushpinOutlined,
   ReloadOutlined,
   SearchOutlined,
+  SettingOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -16,6 +18,7 @@ import {
   Empty,
   Input,
   Modal,
+  Popconfirm,
   Segmented,
   Select,
   Space,
@@ -33,6 +36,18 @@ import type { Key } from 'react';
 import type { AccountSummary } from '@wkbd/shared';
 import { api, explainError } from '../api/client';
 import { quickPresets } from '../components/QuickRanges';
+import {
+  CATEGORIES,
+  categoryMeta,
+  classifyComment,
+  lintTemplate,
+  loadTemplates,
+  pickTemplate,
+  saveTemplates,
+  type CommentCategory,
+  type ReplyTemplate,
+} from './comment/replyTemplates';
+import { TemplateDrawer } from './comment/TemplateDrawer';
 
 /**
  * 评论区维护专区。
@@ -180,12 +195,34 @@ export default function CommentCenterPage() {
     [rows],
   );
 
+  /* ---------------- 回复模板 ---------------- */
+
+  const [templates, setTemplates] = useState<ReplyTemplate[]>(loadTemplates);
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const updateTemplates = (list: ReplyTemplate[]) => {
+    setTemplates(list);
+    saveTemplates(list);
+  };
+
+  /** 评论类型筛选（本地过滤，不再请求平台） */
+  const [catFilter, setCatFilter] = useState<'all' | CommentCategory>('all');
+
+  const filteredRows = useMemo(
+    () => (catFilter === 'all' ? rows : rows.filter((r) => classifyComment(r.content).category === catFilter)),
+    [rows, catFilter],
+  );
+
   /* ---------------- 批量选择 ---------------- */
 
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const keySet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
-  /** 选中的行（按当前数据回捞，翻页/刷新后自动丢掉已不存在的 key） */
-  const selectedRows = useMemo(() => rows.filter((r) => keySet.has(rowKeyOf(r))), [rows, keySet]);
+  /** 选中的行（按当前可见数据回捞，翻页/刷新后自动丢掉已不存在的 key） */
+  const selectedRows = useMemo(() => filteredRows.filter((r) => keySet.has(rowKeyOf(r))), [filteredRows, keySet]);
+
+  // 切类型筛选后清空勾选，避免"看不见的行还在被批量操作"
+  useEffect(() => {
+    setSelectedKeys([]);
+  }, [catFilter]);
 
   const rowSelection = {
     selectedRowKeys: selectedKeys,
@@ -278,15 +315,51 @@ export default function CommentCenterPage() {
 
   const [batchReplyOpen, setBatchReplyOpen] = useState(false);
   const [batchReplyText, setBatchReplyText] = useState('');
+  /** same = 整批同一段文案；auto = 每条按评论类型套对应模板 */
+  const [batchMode, setBatchMode] = useState<'same' | 'auto'>('auto');
+
+  /** 自动匹配模式下的预览：每类多少条、会用哪条模板 */
+  const batchPreview = useMemo(() => {
+    const map = new Map<CommentCategory, { count: number; tpl: ReplyTemplate | null }>();
+    for (const r of selectedRows) {
+      const cat = classifyComment(r.content).category;
+      const cur = map.get(cat) ?? { count: 0, tpl: pickTemplate(templates, cat) };
+      cur.count += 1;
+      cur.tpl = pickTemplate(templates, cat);
+      map.set(cat, cur);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[1].count - a[1].count);
+  }, [selectedRows, templates]);
+
+  const batchRisky = batchPreview.filter(([, v]) => v.tpl && !lintTemplate(v.tpl.content).ok).length;
 
   const submitBatchReply = async () => {
-    const text = batchReplyText.trim();
-    if (!text) {
-      message.warning('回复内容不能为空');
-      return;
-    }
     const targets = selectedRows;
     if (targets.length === 0) return;
+
+    // 两种模式：整批同一段文案 / 每条按自身类型套模板（更自然，也不会被一眼看出批量）
+    let items: Array<{ row: CommentRow; content: string }> = [];
+    if (batchMode === 'auto') {
+      const missing: string[] = [];
+      for (const r of targets) {
+        const tpl = pickTemplate(templates, classifyComment(r.content).category);
+        if (tpl) items.push({ row: r, content: tpl.content });
+        else missing.push(r.commentId);
+      }
+      if (items.length === 0) {
+        message.warning('没有可用模板：请先在「回复模板」里启用至少一条模板（含「其他」兜底）');
+        return;
+      }
+      if (missing.length > 0) message.info(`跳过 ${missing.length} 条没有匹配模板的评论`);
+    } else {
+      const text = batchReplyText.trim();
+      if (!text) {
+        message.warning('回复内容不能为空');
+        return;
+      }
+      items = targets.map((r) => ({ row: r, content: text }));
+    }
+
     setBatchBusy(true);
     try {
       const res = await api.post<{
@@ -294,13 +367,13 @@ export default function CommentCenterPage() {
         ok: number;
         total: number;
       }>('/api/comment/reply-batch', {
-        items: targets.map((r) => ({
-          advertiserId: r.advertiserId,
-          commentId: r.commentId,
-          photoId: r.photoId,
-          photoAuthorId: r.photoAuthorId,
-          replyToUserId: r.authorId,
-          content: text,
+        items: items.map(({ row, content }) => ({
+          advertiserId: row.advertiserId,
+          commentId: row.commentId,
+          photoId: row.photoId,
+          photoAuthorId: row.photoAuthorId,
+          replyToUserId: row.authorId,
+          content,
         })),
       });
       if (res.ok === res.total) {
@@ -337,6 +410,50 @@ export default function CommentCenterPage() {
     });
   };
 
+  /* ---------------- 一键回复（按类型套模板） ---------------- */
+
+  const [quickBusy, setQuickBusy] = useState<string | null>(null);
+
+  /** 发一条回复（单条/一键共用） */
+  const sendReplyOne = async (row: CommentRow, content: string): Promise<boolean> => {
+    const res = await api.post<{ results: Array<{ commentId: string; ok: boolean; message?: string }> }>(
+      '/api/comment/reply',
+      {
+        advertiserId: row.advertiserId,
+        items: [
+          {
+            commentId: row.commentId,
+            photoId: row.photoId,
+            photoAuthorId: row.photoAuthorId,
+            replyToUserId: row.authorId,
+            content: content.trim(),
+          },
+        ],
+      },
+    );
+    const r = res.results[0];
+    if (r?.ok) {
+      message.success('回复已发布');
+      await refetch();
+      if (thread) void loadThread(thread, true);
+      return true;
+    }
+    message.error(`回复失败：${r?.message ?? '平台未确认成功'}`);
+    return false;
+  };
+
+  /** 一键回复：自动分类 → 取该类启用模板 → 确认后直接发 */
+  const quickReply = async (row: CommentRow, tpl: ReplyTemplate) => {
+    setQuickBusy(rowKeyOf(row));
+    try {
+      await sendReplyOne(row, tpl.content);
+    } catch (err) {
+      message.error(explainError(err));
+    } finally {
+      setQuickBusy(null);
+    }
+  };
+
   /* ---------------- 回复 ---------------- */
 
   const [replyTarget, setReplyTarget] = useState<{ row: CommentRow; toUserId: string; toCommentId: string } | null>(null);
@@ -346,7 +463,9 @@ export default function CommentCenterPage() {
   const openReply = (row: CommentRow, target?: CommentRow) => {
     const t = target ?? row;
     setReplyTarget({ row, toUserId: t.authorId, toCommentId: t.commentId });
-    setReplyText('');
+    // 预填该评论类型的模板，用户可以直接改（改完再发，比从空白写快）
+    const tpl = pickTemplate(templates, classifyComment(row.content).category);
+    setReplyText(tpl?.content ?? '');
   };
 
   const submitReply = async () => {
@@ -356,31 +475,36 @@ export default function CommentCenterPage() {
       message.warning('回复内容不能为空');
       return;
     }
+    const lint = lintTemplate(text);
+    if (!lint.ok) {
+      const go = await new Promise<boolean>((resolve) => {
+        modal.confirm({
+          title: '这段回复命中风险词',
+          content: (
+            <div style={{ fontSize: 13, lineHeight: 1.7 }}>
+              检测到：{lint.issues.join('、')}。
+              <br />
+              平台审核标准同样约束评论区互动，引导下载、留联系方式、外链都可能被处理。确定还要发？
+            </div>
+          ),
+          okText: '仍然发送',
+          okButtonProps: { danger: true },
+          cancelText: '回去改',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!go) return;
+    }
     setReplyBusy(true);
     try {
-      const res = await api.post<{ results: Array<{ commentId: string; ok: boolean; message?: string }> }>(
-        '/api/comment/reply',
-        {
-          advertiserId: replyTarget.row.advertiserId,
-          items: [
-            {
-              commentId: replyTarget.toCommentId,
-              photoId: replyTarget.row.photoId,
-              photoAuthorId: replyTarget.row.photoAuthorId,
-              replyToUserId: replyTarget.toUserId,
-              content: text,
-            },
-          ],
-        },
+      const ok = await sendReplyOne(
+        { ...replyTarget.row, commentId: replyTarget.toCommentId, authorId: replyTarget.toUserId },
+        text,
       );
-      const r = res.results[0];
-      if (r?.ok) {
-        message.success('回复已发布');
+      if (ok) {
         setReplyTarget(null);
-        await refetch();
-        if (thread) void loadThread(thread, true);
-      } else {
-        message.error(`回复失败：${r?.message ?? '平台未确认成功'}`);
+        setReplyText('');
       }
     } catch (err) {
       message.error(explainError(err));
@@ -506,6 +630,22 @@ export default function CommentCenterPage() {
       ),
     },
     {
+      title: '类型',
+      key: 'category',
+      width: 100,
+      render: (_, r) => {
+        const cls = classifyComment(r.content);
+        const meta = categoryMeta(cls.category);
+        return (
+          <Tooltip title={cls.hits.length ? `命中关键词：${cls.hits.join('、')}` : '未命中关键词，走「其他」兜底模板'}>
+            <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+              {meta.label}
+            </Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: '视频',
       key: 'photo',
       width: 190,
@@ -531,12 +671,49 @@ export default function CommentCenterPage() {
     {
       title: '操作',
       key: 'op',
-      width: 230,
+      width: 300,
       render: (_, r) => {
         const readOnly = readOnlySet.has(r.advertiserId);
+        const cls = classifyComment(r.content);
+        const tpl = pickTemplate(templates, cls.category);
+        const lint = tpl ? lintTemplate(tpl.content) : { ok: true, issues: [] as string[] };
         return (
           <Space size={2} wrap>
-            <Tooltip title={readOnly ? '代投白名单账户只读' : '回复这条评论'}>
+            <Popconfirm
+              disabled={readOnly || !tpl}
+              title={tpl ? `用「${tpl.name}」一键回复？` : '没有可用模板'}
+              description={
+                tpl ? (
+                  <div style={{ maxWidth: 340, fontSize: 12, lineHeight: 1.6 }}>
+                    <div style={{ color: 'rgba(128,128,128,.9)', marginBottom: 4 }}>
+                      {categoryMeta(cls.category).label} · 将发送：
+                    </div>
+                    {tpl.content}
+                    {!lint.ok && (
+                      <div style={{ color: '#A32D2D', marginTop: 6 }}>
+                        ⚠️ 该模板命中风险词（{lint.issues.join('、')}），建议先改模板
+                      </div>
+                    )}
+                  </div>
+                ) : null
+              }
+              okText="发送"
+              cancelText="取消"
+              onConfirm={() => tpl && void quickReply(r, tpl)}
+            >
+              <Tooltip title={readOnly ? '代投白名单账户只读' : tpl ? '按评论类型自动套模板并发送' : '模板里没有可用的兜底模板'}>
+                <Button
+                  size="small"
+                  type="link"
+                  icon={<ThunderboltOutlined />}
+                  disabled={readOnly || !tpl}
+                  loading={quickBusy === rowKeyOf(r)}
+                >
+                  一键回复
+                </Button>
+              </Tooltip>
+            </Popconfirm>
+            <Tooltip title={readOnly ? '代投白名单账户只读' : '手写回复'}>
               <Button size="small" type="link" icon={<MessageOutlined />} disabled={readOnly} onClick={() => openReply(r)}>
                 回复
               </Button>
@@ -586,9 +763,14 @@ export default function CommentCenterPage() {
             只覆盖广告视频（投放素材）的评论；平台无「删除评论」，屏蔽为单向操作
           </Typography.Text>
         </div>
-        <Button icon={<ReloadOutlined />} loading={isFetching} onClick={() => void refetch()}>
-          刷新
-        </Button>
+        <Space size={6}>
+          <Button icon={<SettingOutlined />} onClick={() => setTemplateOpen(true)}>
+            回复模板
+          </Button>
+          <Button icon={<ReloadOutlined />} loading={isFetching} onClick={() => void refetch()}>
+            刷新
+          </Button>
+        </Space>
       </div>
 
       <Card size="small" style={{ marginBottom: 12 }}>
@@ -636,6 +818,15 @@ export default function CommentCenterPage() {
               { label: '全部状态', value: 'all' },
               { label: '未隐藏', value: '1' },
               { label: '已隐藏', value: '2' },
+            ]}
+          />
+          <Select
+            style={{ width: 132 }}
+            value={catFilter}
+            onChange={setCatFilter}
+            options={[
+              { label: '全部类型', value: 'all' },
+              ...CATEGORIES.map((c) => ({ label: c.label, value: c.key })),
             ]}
           />
           <Input
@@ -720,12 +911,12 @@ export default function CommentCenterPage() {
         rowKey={rowKeyOf}
         size="small"
         columns={columns}
-        dataSource={rows}
+        dataSource={filteredRows}
         loading={isFetching}
         rowSelection={rowSelection}
-        locale={{ emptyText: <Empty description="这个时间范围内没有评论" /> }}
+        locale={{ emptyText: <Empty description={catFilter === 'all' ? '这个时间范围内没有评论' : '该类型下没有评论'} /> }}
         pagination={{ pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
-        scroll={{ x: 1360 }}
+        scroll={{ x: 1580 }}
       />
 
       {/* 批量回复弹窗 */}
@@ -739,24 +930,65 @@ export default function CommentCenterPage() {
         onCancel={() => setBatchReplyOpen(false)}
         width={560}
       >
-        <div style={{ marginBottom: 8, fontSize: 12, color: 'rgba(128,128,128,.95)' }}>
-          同一段文案会逐条回复给选中的评论（按平台上限分批下发，逐条核对结果）。
-        </div>
-        <Space wrap size={6} style={{ marginBottom: 8 }}>
-          {QUICK_REPLIES.map((t) => (
-            <Tag key={t} style={{ cursor: 'pointer' }} onClick={() => setBatchReplyText(t)}>
-              {t}
-            </Tag>
-          ))}
-        </Space>
-        <Input.TextArea
-          rows={4}
-          maxLength={300}
-          showCount
-          value={batchReplyText}
-          onChange={(e) => setBatchReplyText(e.target.value)}
-          placeholder="输入统一回复内容（平台限制 300 字内）"
+        <Segmented
+          value={batchMode}
+          onChange={(v) => setBatchMode(v as 'same' | 'auto')}
+          options={[
+            { label: '按类型自动匹配', value: 'auto' },
+            { label: '统一文案', value: 'same' },
+          ]}
+          style={{ marginBottom: 10 }}
         />
+
+        {batchMode === 'auto' ? (
+          <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+            <div style={{ color: 'rgba(128,128,128,.95)', marginBottom: 8 }}>
+              每条评论按自动识别的类型挑对应模板发送，不同评论话术不同，观感更自然。
+            </div>
+            {batchPreview.map(([cat, v]) => {
+              const meta = categoryMeta(cat);
+              const lint = v.tpl ? lintTemplate(v.tpl.content) : { ok: true, issues: [] as string[] };
+              return (
+                <div key={cat} style={{ display: 'flex', gap: 6, alignItems: 'baseline', marginBottom: 4 }}>
+                  <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                    {meta.label}
+                  </Tag>
+                  <span>× {v.count}</span>
+                  <span style={{ color: 'rgba(128,128,128,.95)' }}>
+                    {v.tpl ? `用「${v.tpl.name}」` : '无可用模板，将跳过'}
+                  </span>
+                  {v.tpl && !lint.ok && <span style={{ color: '#A32D2D' }}>⚠️ 模板含风险词</span>}
+                </div>
+              );
+            })}
+            {batchRisky > 0 && (
+              <div style={{ marginTop: 8, color: '#A32D2D' }}>
+                有 {batchRisky} 类模板命中风险词（引导下载/留联系方式/外链），发出去可能被平台处理，建议先改模板。
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            <div style={{ marginBottom: 8, fontSize: 12, color: 'rgba(128,128,128,.95)' }}>
+              同一段文案会逐条回复给选中的评论（按平台上限分批下发，逐条核对结果）。
+            </div>
+            <Space wrap size={6} style={{ marginBottom: 8 }}>
+              {QUICK_REPLIES.map((t) => (
+                <Tag key={t} style={{ cursor: 'pointer' }} onClick={() => setBatchReplyText(t)}>
+                  {t}
+                </Tag>
+              ))}
+            </Space>
+            <Input.TextArea
+              rows={4}
+              maxLength={300}
+              showCount
+              value={batchReplyText}
+              onChange={(e) => setBatchReplyText(e.target.value)}
+              placeholder="输入统一回复内容（平台限制 300 字内；不要出现微信/QQ/外链/二维码）"
+            />
+          </>
+        )}
       </Modal>
 
       {/* 回复弹窗 */}
@@ -869,6 +1101,14 @@ export default function CommentCenterPage() {
           <Empty description="没有取到评论树" />
         )}
       </Drawer>
+
+      {/* 回复模板管理 */}
+      <TemplateDrawer
+        open={templateOpen}
+        templates={templates}
+        onClose={() => setTemplateOpen(false)}
+        onChange={updateTemplates}
+      />
     </div>
   );
 }

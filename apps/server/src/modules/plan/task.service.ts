@@ -17,6 +17,7 @@ import {
   VERIFY_STATUS,
 } from '@wkbd/shared';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CreativeAttrStore } from '../../prisma/creative-attr.store';
 import { MapiError } from '../../mapi/mapi-error';
 import { PlanApi, type CreateResult } from './plan.api';
 import { buildCampaignPayload, buildCreativePayload, buildUnitPayload, SEARCH_KEYWORDS_META, SearchKeywordsMeta } from './plan.mapper';
@@ -85,6 +86,7 @@ export class TaskService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly planApi: PlanApi,
+    private readonly attrStore: CreativeAttrStore,
   ) {}
 
   /* ------------------------------------------------------------------
@@ -547,6 +549,20 @@ export class TaskService {
           -1,
           item.level,
         );
+      }
+
+      // 创意属性即建即存：平台 list / detail 接口都**不回传广告语**，
+      // 创建时这份 payload 是唯一来源，漏存就等于文案永久丢失（1130 批次已踩坑）。
+      // 失败只记日志、不推翻创建结果 —— 创意在平台上已经存在了。
+      // campaignId / unitId 等非广告语字段由后续 creativeAttrs.sync() 回读补齐。
+      if (item.level === TASK_LEVEL.CREATIVE) {
+        await this.attrStore
+          .upsertFromPayload(item.advertiserId, String(result.platformId), payload)
+          .catch((e) =>
+            this.logger.warn(
+              `创意 #${item.id} 属性落库失败（不影响创建）：${(e as Error).message.slice(0, 120)}`,
+            ),
+          );
       }
 
       // 搜索广告关键词：组创建成功后追加下发。关键词失败**不推翻**组创建结果

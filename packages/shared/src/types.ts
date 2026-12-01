@@ -283,7 +283,7 @@ export interface PlanRow {
   appDownloadType?: number | null;
   /** 优先从应用商店下载 use_app_market：0 / 1 */
   useAppMarket?: number | null;
-  /** 应用商店列表 app_store：huawei/oppo/vivo/xiaomi/meizu/smartian/honor */
+  /** 应用商店列表 app_store：huawei/oppo/vivo/xiaomi/meizu/smartisan/honor */
   appStores?: string[] | null;
   /** 定向：地域 */
   region?: number[];

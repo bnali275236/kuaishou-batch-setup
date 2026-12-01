@@ -16,7 +16,10 @@ const fs = require('fs');
 
 const ROOT = path.join(__dirname, '..');
 const XLSX = require(path.join(ROOT, 'node_modules/xlsx'));
-const DEFAULT_FILE = 'D:/.A/盼之电竞/剪辑素材/搜索词/template_v1.24b7784fcc80d6c0.xlsx';
+// 现役词包：500 词（盼之品牌 52 + 竞品电竞品牌 + 通用陪玩/代练需求词），全广泛匹配。
+// 2026-11-30 纠错：原默认指向 template_v1.24….xlsx（250 词是「账号交易/回收/估值」旧方向，
+// 品牌词仅 60），与 build-matrix-* 在投批次不一致，单独补词会把旧词灌进去 → 统一到现役文件。
+const DEFAULT_FILE = 'D:/.A/盼之电竞/剪辑素材/搜索词/快手搜索词.xlsx';
 const BASE = process.env.WKB_BASE || 'http://127.0.0.1:7801';
 
 function parseArgs() {

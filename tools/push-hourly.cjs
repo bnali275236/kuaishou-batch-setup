@@ -140,7 +140,8 @@ async function planInfo(acc) {
   try {
     const list = await api('/api/manage/structure', { advertiserId: acc.id, level: 'campaign' }, 45000);
     const arr = Array.isArray(list) ? list : list.rows || [];
-    const re = new RegExp(`-${SUFFIX.replace(/^-/, '')}[A-Z]?$`);
+    // 计划名后缀可能是 -1130 / -1130B / -1130-2（同日后缀补建），三种都要认
+    const re = new RegExp(`-${SUFFIX.replace(/^-/, '')}[A-Z]?(?:-\\d+)?$`);
     const mine = arr.filter((p) => re.test(String(p.name || p.campaignName || '')));
     if (!mine.length) return { found: false, running: 0, total: 0, budget: '—', bids: [], units: 0, plans: [] };
 

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PLAN_PATHS } from '@wkbd/shared';
 import { MapiGateway } from '../../mapi/mapi.gateway';
+import { CreativeAttrStore } from '../../prisma/creative-attr.store';
 import { PrismaService } from '../../prisma/prisma.service';
 
 /**
@@ -31,11 +32,14 @@ export class CreativeAttrsService {
   constructor(
     private readonly gateway: MapiGateway,
     private readonly prisma: PrismaService,
+    private readonly attrStore: CreativeAttrStore,
   ) {}
 
   /**
-   * 创建创意成功后直接落属性（推荐路径）：平台 list 接口不返回广告语/分类名，
+   * 创建创意成功后直接落属性（推荐路径）：平台 list / detail 接口都不返回广告语，
    * 但这些参数本来就是创建时传的 —— 创建即入库，比回读更可靠。
+   *
+   * 实现委托给全局的 CreativeAttrStore，保证任务引擎与手工创建两条路径写入一致。
    */
   async upsertFromCreate(
     advertiserId: string,
@@ -51,24 +55,7 @@ export class CreativeAttrsService {
       actionBarText?: string;
     },
   ): Promise<void> {
-    if (!creativeId) return;
-    const row = {
-      advertiserId,
-      creativeId,
-      creativeName: fields.creativeName ?? null,
-      campaignId: fields.campaignId ?? null,
-      unitId: fields.unitId ?? null,
-      description: fields.description ?? null,
-      plcDescription: fields.plcDescription ?? null,
-      categoryName: fields.categoryId != null ? String(fields.categoryId) : null,
-      tagsJson: fields.tags?.length ? JSON.stringify(fields.tags) : null,
-      actionBarText: fields.actionBarText ?? null,
-    };
-    await this.prisma.creativeAttribute.upsert({
-      where: { advertiserId_creativeId: { advertiserId, creativeId } },
-      create: row,
-      update: row,
-    });
+    await this.attrStore.upsertFromCreate(advertiserId, creativeId, fields);
   }
 
   /**

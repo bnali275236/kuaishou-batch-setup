@@ -17,6 +17,7 @@ const DICT = {
   tasks: '批量任务',
   accounts: '账户管理',
   hot: '实时热点',
+  ask: '口径查询',
   settings: '设置',
 } as const;
 

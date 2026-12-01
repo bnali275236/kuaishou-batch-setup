@@ -819,7 +819,7 @@ export const APP_STORE_META: Record<string, string> = {
   vivo: 'vivo',
   xiaomi: '小米',
   meizu: '魅族',
-  smartian: '锤子',
+  smartisan: '锤子',
   honor: '荣耀',
 };
 

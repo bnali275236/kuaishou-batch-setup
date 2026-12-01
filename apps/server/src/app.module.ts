@@ -15,6 +15,7 @@ import { MaterialModule } from './modules/material/material.module';
 import { ManageModule } from './modules/manage/manage.module';
 import { OauthModule } from './modules/oauth/oauth.module';
 import { PlanModule } from './modules/plan/plan.module';
+import { QingsongModule } from './modules/qingsong/qingsong.module';
 import { ReportModule } from './modules/report/report.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { AccessGuard } from './modules/system/share.guard';
@@ -41,6 +42,7 @@ import { SystemModule } from './modules/system/system.module';
     HotTopicsModule,
     MaterialModule,
     ManageModule,
+    QingsongModule,
     SystemModule,
     SchedulerModule,
   ],
