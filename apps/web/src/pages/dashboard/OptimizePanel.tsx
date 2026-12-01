@@ -17,7 +17,7 @@ import {
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { api, explainError } from '../../api/client';
 
 /* --------------------------------------------------------------------------
@@ -84,6 +84,23 @@ const LEVEL_COLOR: Record<OptimizeLevel, string> = {
 
 const keyOf = (c: OptimizeCandidate) => `${c.advertiserId}-${c.level}-${c.id}`;
 
+const METRIC_LABEL: Record<OptimizeMetric, string> = {
+  activation: '激活',
+  conversion: '转化数',
+  pay: '付费次数',
+};
+
+const DAYS_LABEL: Record<number, string> = { 1: '今天', 3: '近 3 天', 7: '近 7 天' };
+
+function Line({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div style={{ display: 'flex', gap: 8, fontSize: 13, lineHeight: 1.9 }}>
+      <span style={{ flex: '0 0 70px', color: '#8c8c8c' }}>{label}</span>
+      <span style={{ flex: 1, minWidth: 0 }}>{children}</span>
+    </div>
+  );
+}
+
 const money = (v: number) => `¥${v.toFixed(2)}`;
 
 interface Props {
@@ -98,6 +115,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
   const { message, modal } = App.useApp();
 
   const [rules, setRules] = useState<OptimizeRules | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
@@ -150,6 +168,13 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
   const onClickOptimize = async () => {
     const r = await ensureRules();
     if (!r) return;
+    // 先出确认弹窗，别一点就开始扫（扫描要打十几个账户的接口，容易误会成已经在动账户了）
+    setConfirmOpen(true);
+  };
+
+  /** 确认弹窗里点「开始扫描」才真正预览 */
+  const startPreview = async () => {
+    setConfirmOpen(false);
     await runPreview();
   };
 
@@ -316,7 +341,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
   return (
     <>
       <Space size={6}>
-        <Tooltip title="按「空耗 / 成本过高」规则扫一遍在投的计划、组、创意，列清单确认后暂停">
+        <Tooltip title="按「空耗 / 成本过高」规则扫描在投的计划、组、创意；点击后先确认范围，只出清单，不直接动账户">
           <Button
             size="small"
             type="primary"
@@ -332,6 +357,82 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
           <Button size="small" icon={<SettingOutlined />} onClick={() => void openConfig()} />
         </Tooltip>
       </Space>
+
+      {/* ---------------- 点击后先确认，再扫描 ---------------- */}
+      <Modal
+        open={confirmOpen}
+        title="一键优化 · 确认扫描范围"
+        width={560}
+        onCancel={() => setConfirmOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setConfirmOpen(false)}>取消</Button>
+            <Button
+              onClick={() => {
+                setConfirmOpen(false);
+                void openConfig();
+              }}
+            >
+              先改条件
+            </Button>
+            <Button type="primary" loading={loading} onClick={() => void startPreview()}>
+              开始扫描
+            </Button>
+          </Space>
+        }
+      >
+        {rules && (
+          <div style={{ marginTop: 4 }}>
+            <Line label="扫描范围">
+              {scopeHint}
+              {advertiserIds.length > 8 && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  ，耗时约 {Math.max(2, Math.round(advertiserIds.length * 0.5))} 秒
+                </Typography.Text>
+              )}
+            </Line>
+            <Line label="数据区间">
+              {DAYS_LABEL[rules.days] ?? `近 ${rules.days} 天`} · 口径 {METRIC_LABEL[rules.metric]}
+            </Line>
+            <Line label="优化层级">
+              {(['campaign', 'unit', 'creative'] as const)
+                .filter((k) => rules.levels[k])
+                .map((k) => LEVEL_LABEL[k])
+                .join(' / ') || <span style={{ color: '#cf1322' }}>未选择</span>}
+            </Line>
+            <Line label="规则">
+              <div>
+                <div>
+                  {rules.waste.enabled ? '✓' : '✗'} 空耗：消耗 ≥ {rules.waste.chargeYuan} 元 且 转化数为 0
+                </div>
+                <div>
+                  {rules.highCost.enabled ? '✓' : '✗'} 成本过高：消耗 ≥ {rules.highCost.chargeYuan} 元 且{' '}
+                  {METRIC_LABEL[rules.metric]} ≥ {rules.highCost.minConv} 个 且 单体成本 ≥{' '}
+                  {rules.highCost.maxCostYuan} 元
+                </div>
+              </div>
+            </Line>
+            <Line label="保护">
+              {[rules.onlyRunning ? '只处理投放中的' : null, rules.respectExempt ? '跳过豁免名单' : null]
+                .filter(Boolean)
+                .join(' · ') || '无'}
+            </Line>
+
+            <Alert
+              style={{ marginTop: 14 }}
+              type="warning"
+              showIcon
+              message="这一步只做只读扫描，不会暂停任何东西"
+              description={
+                <span style={{ fontSize: 12 }}>
+                  扫完会列出命中的计划/组/创意清单，你在清单里勾选并再次确认「暂停选中」后才真正下发；
+                  扫描本身不改任何账户。
+                </span>
+              }
+            />
+          </div>
+        )}
+      </Modal>
 
       {/* ---------------- 配置 ---------------- */}
       <Modal
