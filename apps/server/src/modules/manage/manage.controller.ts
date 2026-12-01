@@ -119,6 +119,28 @@ class RenameDto {
   name!: string;
 }
 
+/** 批量改预算：计划/组，逐条下发（平台无批量预算接口） */
+class BatchBudgetDto {
+  advertiserId!: string;
+  @IsIn(['campaign', 'unit'])
+  level!: 'campaign' | 'unit';
+  items!: Array<{ id: string; budgetYuan: number }>;
+}
+
+/** 批量改出价：仅广告组，逐条下发（每条价格可不同） */
+class BatchBidDto {
+  advertiserId!: string;
+  items!: Array<{ unitId: string; bidYuan: number }>;
+}
+
+/** 批量改名：最终名字由前端算好（前缀/后缀/替换） */
+class BatchRenameDto {
+  advertiserId!: string;
+  @IsIn(['campaign', 'unit', 'creative'])
+  level!: 'campaign' | 'unit' | 'creative';
+  items!: Array<{ id: string; name: string }>;
+}
+
 @Controller('api/manage')
 export class ManageController {
   constructor(private readonly manage: ManageService) {}
@@ -218,5 +240,25 @@ export class ManageController {
   @Post('rename')
   rename(@Body() body: RenameDto) {
     return this.manage.rename(body.advertiserId, body.level, body.id, body.name);
+  }
+
+  /* —— 批量操作（看板多选后用） —— */
+
+  /** 批量改预算（计划/组；逐条下发，返回每条结果） */
+  @Post('batch-budget')
+  batchBudget(@Body() body: BatchBudgetDto) {
+    return this.manage.batchBudget(body.advertiserId, body.level, body.items ?? []);
+  }
+
+  /** 批量改出价（广告组；逐条下发，返回每条结果） */
+  @Post('batch-bid')
+  batchBid(@Body() body: BatchBidDto) {
+    return this.manage.batchBid(body.advertiserId, body.items ?? []);
+  }
+
+  /** 批量改名（最终名字由前端算好传进来） */
+  @Post('batch-rename')
+  batchRename(@Body() body: BatchRenameDto) {
+    return this.manage.batchRename(body.advertiserId, body.level, body.items ?? []);
   }
 }

@@ -8,6 +8,13 @@ import { PlanApi, StatusUpdateResult } from '../plan/plan.api';
 /** 盯盘看板「进入账户」后的层级 */
 export type ManageLevel = 'campaign' | 'unit' | 'creative';
 
+/** 批量操作的单条结果（逐条回报，绝不把部分失败当成功） */
+export interface BatchItemResult {
+  id: string;
+  ok: boolean;
+  message?: string;
+}
+
 export interface StructureItem {
   id: string;
   name: string | null;
@@ -446,6 +453,16 @@ export class ManageService {
     name: string,
   ): Promise<Record<string, unknown>> {
     await this.assertWritable(advertiserId);
+    return this.sendRename(advertiserId, level, id, name);
+  }
+
+  /** 内部：真正下发改名（不含只读校验） */
+  private async sendRename(
+    advertiserId: string,
+    level: 'campaign' | 'unit' | 'creative',
+    id: string,
+    name: string,
+  ): Promise<Record<string, unknown>> {
     const newName = String(name || '').trim();
     if (!newName) throw new Error('新名称不能为空');
     if (newName.length > 100) throw new Error('名称超过 100 字，平台会拒收');
@@ -526,6 +543,126 @@ export class ManageService {
     budgetYuan: number,
   ): Promise<Record<string, unknown>> {
     await this.assertWritable(advertiserId);
+    return this.sendCampaignBudget(advertiserId, campaignId, budgetYuan);
+  }
+
+  /** 改组日预算（元 → 厘；0 = 不限） */
+  async updateUnitBudget(
+    advertiserId: string,
+    unitId: string,
+    budgetYuan: number,
+  ): Promise<Record<string, unknown>> {
+    await this.assertWritable(advertiserId);
+    return this.sendUnitBudget(advertiserId, unitId, budgetYuan);
+  }
+
+  /* ---------------- 批量操作（多选后一次改多条） ---------------- */
+
+  /**
+   * 批量改预算。
+   *
+   * 平台没有批量预算接口（计划/组都是一次一个 id），只能逐条下发；
+   * 这里做并发 3 的池子，逐条收集成功/失败，**不会把部分失败当成功**。
+   * 平台下限：计划 ≥500 元、组 ≥100 元（0 = 不限），低于下限的直接本地拦掉省配额。
+   */
+  async batchBudget(
+    advertiserId: string,
+    level: 'campaign' | 'unit',
+    items: Array<{ id: string; budgetYuan: number }>,
+  ): Promise<{ total: number; ok: number; results: BatchItemResult[] }> {
+    await this.assertWritable(advertiserId);
+    const min = level === 'campaign' ? 500 : 100;
+    const results = await this.runPool(items, 3, async (it) => {
+      const yuan = Number(it.budgetYuan);
+      if (!Number.isFinite(yuan) || yuan < 0) return { id: it.id, ok: false, message: '预算不合法' };
+      if (yuan !== 0 && yuan < min) {
+        return { id: it.id, ok: false, message: `${level === 'campaign' ? '计划' : '组'}预算不能低于 ${min} 元（0 = 不限）` };
+      }
+      try {
+        if (level === 'campaign') await this.sendCampaignBudget(advertiserId, it.id, yuan);
+        else await this.sendUnitBudget(advertiserId, it.id, yuan);
+        return { id: it.id, ok: true };
+      } catch (e) {
+        return { id: it.id, ok: false, message: (e as Error).message.slice(0, 200) };
+      }
+    });
+    return { total: items.length, ok: results.filter((r) => r.ok).length, results };
+  }
+
+  /**
+   * 批量改出价（仅广告组，元 → 厘）。
+   *
+   * 单条走 `ad_unit/update/bid`（unit_id）；多条且同一个价可以走 unit_ids 批量，
+   * 但「按各自现价 ±N%」时每条价不同 → 必须逐条。这里统一逐条，行为可预期。
+   */
+  async batchBid(
+    advertiserId: string,
+    items: Array<{ unitId: string; bidYuan: number }>,
+  ): Promise<{ total: number; ok: number; results: BatchItemResult[] }> {
+    await this.assertWritable(advertiserId);
+    const results = await this.runPool(items, 3, async (it) => {
+      const yuan = Number(it.bidYuan);
+      if (!Number.isFinite(yuan) || yuan <= 0) return { id: it.unitId, ok: false, message: '出价必须大于 0' };
+      if (yuan > 3000) return { id: it.unitId, ok: false, message: '出价超过平台上限 3000 元' };
+      try {
+        await this.gateway.call({
+          advertiserId,
+          path: PLAN_PATHS.UNIT_BID_UPDATE,
+          body: {
+            advertiser_id: this.numericId(advertiserId),
+            unit_id: this.numericId(it.unitId),
+            bid: yuanToLi(yuan),
+          },
+          category: 'create',
+          action: 'manage.unit.update_bid',
+        });
+        return { id: it.unitId, ok: true };
+      } catch (e) {
+        return { id: it.unitId, ok: false, message: (e as Error).message.slice(0, 200) };
+      }
+    });
+    return { total: items.length, ok: results.filter((r) => r.ok).length, results };
+  }
+
+  /** 批量改名（前缀/后缀/整体替换由前端算好最终名字传进来，服务端只负责逐条下发） */
+  async batchRename(
+    advertiserId: string,
+    level: 'campaign' | 'unit' | 'creative',
+    items: Array<{ id: string; name: string }>,
+  ): Promise<{ total: number; ok: number; results: BatchItemResult[] }> {
+    await this.assertWritable(advertiserId);
+    const results = await this.runPool(items, 2, async (it) => {
+      const name = String(it.name ?? '').trim();
+      if (!name) return { id: it.id, ok: false, message: '新名称不能为空' };
+      if (name.length > 100) return { id: it.id, ok: false, message: '名称超过 100 字' };
+      try {
+        await this.sendRename(advertiserId, level, it.id, name);
+        return { id: it.id, ok: true };
+      } catch (e) {
+        return { id: it.id, ok: false, message: (e as Error).message.slice(0, 200) };
+      }
+    });
+    return { total: items.length, ok: results.filter((r) => r.ok).length, results };
+  }
+
+  /** 并发池：固定并发跑完一批，返回与输入同序的结果 */
+  private async runPool<T, R>(items: T[], limit: number, fn: (it: T) => Promise<R>): Promise<R[]> {
+    const out: R[] = new Array(items.length);
+    let cursor = 0;
+    const worker = async () => {
+      for (;;) {
+        const i = cursor;
+        cursor += 1;
+        if (i >= items.length) return;
+        out[i] = await fn(items[i]);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return out;
+  }
+
+  /** 内部：改计划预算（不含只读校验，批量接口已统一校验过一次） */
+  private sendCampaignBudget(advertiserId: string, campaignId: string, budgetYuan: number) {
     return this.gateway.call<Record<string, unknown>>({
       advertiserId,
       path: PLAN_PATHS.CAMPAIGN_UPDATE,
@@ -540,13 +677,8 @@ export class ManageService {
     });
   }
 
-  /** 改组日预算（元 → 厘；0 = 不限） */
-  async updateUnitBudget(
-    advertiserId: string,
-    unitId: string,
-    budgetYuan: number,
-  ): Promise<Record<string, unknown>> {
-    await this.assertWritable(advertiserId);
+  /** 内部：改组预算 */
+  private sendUnitBudget(advertiserId: string, unitId: string, budgetYuan: number) {
     return this.gateway.call<Record<string, unknown>>({
       advertiserId,
       path: PLAN_PATHS.UNIT_BUDGET_UPDATE,

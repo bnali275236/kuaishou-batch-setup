@@ -3,8 +3,10 @@ import {
   App,
   Button,
   Drawer,
+  Input,
   InputNumber,
   Modal,
+  Segmented,
   Space,
   Switch,
   Table,
@@ -14,7 +16,7 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api, explainError } from '../../api/client';
 
 /* ------------------------------------------------------------------
@@ -288,6 +290,186 @@ function NumberEditModal({
   );
 }
 
+/* ---------------- 批量数值编辑弹窗（预算 / 出价） ---------------- */
+
+type NumberMode = 'set' | 'percent';
+
+function BatchNumberModal({
+  open,
+  title,
+  unitLabel,
+  mode,
+  value,
+  preview,
+  note,
+  extra,
+  saving,
+  onModeChange,
+  onValueChange,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  title: string;
+  unitLabel: string;
+  mode: NumberMode;
+  value: number | null;
+  preview: string[];
+  note?: ReactNode;
+  extra?: ReactNode;
+  saving: boolean;
+  onModeChange: (m: NumberMode) => void;
+  onValueChange: (v: number | null) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      title={title}
+      width={560}
+      onCancel={onCancel}
+      destroyOnClose
+      footer={[
+        <Button key="cancel" onClick={onCancel}>
+          取消
+        </Button>,
+        <Button key="ok" type="primary" loading={saving} disabled={value == null} onClick={onConfirm}>
+          确认下发
+        </Button>,
+      ]}
+    >
+      <Space direction="vertical" size={10} style={{ width: '100%' }}>
+        <Segmented
+          value={mode}
+          onChange={(v) => onModeChange(v as NumberMode)}
+          options={[
+            { label: '统一设为', value: 'set' },
+            { label: '按现价调整 %', value: 'percent' },
+          ]}
+        />
+        <Space>
+          <Typography.Text style={{ fontSize: 13 }}>
+            {mode === 'set' ? `统一${unitLabel}` : `调整幅度`}
+          </Typography.Text>
+          <InputNumber
+            value={value}
+            min={mode === 'set' ? 0 : -90}
+            max={mode === 'set' ? 100000000 : 1000}
+            step={mode === 'set' ? 100 : 5}
+            addonAfter={mode === 'set' ? '元' : '%'}
+            style={{ width: 180 }}
+            onChange={(v) => onValueChange(v)}
+          />
+        </Space>
+        {extra}
+        {preview.length > 0 && (
+          <div style={{ fontSize: 12, lineHeight: 1.7, color: 'rgba(128,128,128,.95)' }}>
+            <div style={{ marginBottom: 2 }}>生效预览（前 3 条）：</div>
+            {preview.map((p) => (
+              <div key={p}>{p}</div>
+            ))}
+          </div>
+        )}
+        {note && (
+          <Typography.Text type="secondary" style={{ fontSize: 11, lineHeight: 1.6 }}>
+            {note}
+          </Typography.Text>
+        )}
+      </Space>
+    </Modal>
+  );
+}
+
+/* ---------------- 批量改名弹窗 ---------------- */
+
+type RenameMode = 'prefix' | 'suffix' | 'replace';
+
+function BatchRenameModal({
+  open,
+  levelLabel,
+  count,
+  mode,
+  textA,
+  textB,
+  preview,
+  saving,
+  onModeChange,
+  onTextAChange,
+  onTextBChange,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  levelLabel: string;
+  count: number;
+  mode: RenameMode;
+  textA: string;
+  textB: string;
+  preview: string[];
+  saving: boolean;
+  onModeChange: (m: RenameMode) => void;
+  onTextAChange: (v: string) => void;
+  onTextBChange: (v: string) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      title={`批量改${levelLabel}名（${count} 条）`}
+      width={560}
+      onCancel={onCancel}
+      destroyOnClose
+      footer={[
+        <Button key="cancel" onClick={onCancel}>
+          取消
+        </Button>,
+        <Button key="ok" type="primary" loading={saving} onClick={onConfirm}>
+          确认改名
+        </Button>,
+      ]}
+    >
+      <Space direction="vertical" size={10} style={{ width: '100%' }}>
+        <Segmented
+          value={mode}
+          onChange={(v) => onModeChange(v as RenameMode)}
+          options={[
+            { label: '加前缀', value: 'prefix' },
+            { label: '加后缀', value: 'suffix' },
+            { label: '查找替换', value: 'replace' },
+          ]}
+        />
+        {mode === 'replace' ? (
+          <Space>
+            <Input placeholder="查找" value={textA} onChange={(e) => onTextAChange(e.target.value)} style={{ width: 160 }} />
+            <Typography.Text>→</Typography.Text>
+            <Input placeholder="替换为（可留空 = 删除）" value={textB} onChange={(e) => onTextBChange(e.target.value)} style={{ width: 200 }} />
+          </Space>
+        ) : (
+          <Input
+            placeholder={mode === 'prefix' ? '在名称前加上…' : '在名称后加上…'}
+            value={textA}
+            onChange={(e) => onTextAChange(e.target.value)}
+            style={{ width: 320 }}
+          />
+        )}
+        {preview.length > 0 && (
+          <div style={{ fontSize: 12, lineHeight: 1.7, color: 'rgba(128,128,128,.95)' }}>
+            <div style={{ marginBottom: 2 }}>改名预览（前 3 条）：</div>
+            {preview.map((p) => (
+              <div key={p}>{p}</div>
+            ))}
+          </div>
+        )}
+        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+          名称上限 100 字；平台不允许同名（同计划下组名唯一）。改名会逐条下发，逐条回报成败。
+        </Typography.Text>
+      </Space>
+    </Modal>
+  );
+}
+
 /* ---------------- 主抽屉 ---------------- */
 
 export function AccountDrawer({
@@ -319,6 +501,17 @@ export function AccountDrawer({
   const [budgetEdit, setBudgetEdit] = useState<{ item: StructureItem; isCampaign: boolean } | null>(null);
   const [bidEdit, setBidEdit] = useState<StructureItem | null>(null);
   const [scheduleEdit, setScheduleEdit] = useState<StructureItem | null>(null);
+
+  // 多选 + 批量操作
+  const [selIds, setSelIds] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchKind, setBatchKind] = useState<null | 'budget' | 'bid'>(null);
+  const [batchMode, setBatchMode] = useState<NumberMode>('percent');
+  const [batchValue, setBatchValue] = useState<number | null>(null);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameMode, setRenameMode] = useState<RenameMode>('suffix');
+  const [renameA, setRenameA] = useState('');
+  const [renameB, setRenameB] = useState('');
 
   // 层级报表只有近 7 天：起点超出窗口就裁到窗口
   const today = dayjs().format('YYYY-MM-DD');
@@ -390,6 +583,9 @@ export function AccountDrawer({
       setUnit(null);
       setStructure([]);
       setMetricMap(new Map());
+      setSelIds([]);
+      setBatchKind(null);
+      setRenameOpen(false);
     }
   }, [open]);
 
@@ -527,6 +723,192 @@ export function AccountDrawer({
     } else if (level === 'unit') {
       setUnit(item);
       setLevel('creative');
+    }
+  };
+
+  /* ---------------- 多选与批量操作 ---------------- */
+
+  // 切层级/下钻后，原来的勾选不再有意义
+  useEffect(() => {
+    setSelIds([]);
+  }, [level, campaign?.id, unit?.id]);
+
+  const selSet = useMemo(() => new Set(selIds), [selIds]);
+  const selRows = useMemo(() => rows.filter((r) => selSet.has(r.item.id)), [rows, selSet]);
+  const nameOfId = useMemo(() => new Map(rows.map((r) => [r.item.id, r.item.name ?? r.item.id])), [rows]);
+
+  /** 批量结果统一回报：全成功 toast，有失败弹窗逐条列（不把部分失败当成功） */
+  const reportBatch = (
+    label: string,
+    res: { total: number; ok: number; results: Array<{ id: string; ok: boolean; message?: string }> },
+  ) => {
+    if (!res) return;
+    if (res.ok === res.total) {
+      message.success(`${label}成功 ${res.ok} 条`);
+      return;
+    }
+    const failed = res.results.filter((r) => !r.ok).slice(0, 12);
+    modal.warning({
+      title: `${label}：成功 ${res.ok} / ${res.total} 条`,
+      width: 520,
+      content: (
+        <div style={{ fontSize: 12, lineHeight: 1.7, maxHeight: 240, overflow: 'auto' }}>
+          {failed.map((f) => (
+            <div key={f.id} style={{ marginBottom: 2 }}>
+              · {nameOfId.get(f.id) ?? f.id}：{f.message ?? '平台未返回原因'}
+            </div>
+          ))}
+          {res.results.filter((r) => !r.ok).length > failed.length && <div>… 其余失败项略</div>}
+        </div>
+      ),
+    });
+  };
+
+  const doBatchStatus = async (action: 'RUN' | 'PAUSE' | 'DELETE') => {
+    const ids = selIds.filter((id) => {
+      const row = rows.find((r) => r.item.id === id);
+      return row && row.item.putStatus !== 3;
+    });
+    if (ids.length === 0) {
+      message.info('选中的都已删除，无可操作项');
+      return;
+    }
+    const label = LEVEL_LABEL[level];
+    const run = async () => {
+      setBatchBusy(true);
+      try {
+        const r = await api.post<{ succeeded: string[]; errors: unknown[] }>('/api/manage/status', {
+          advertiserId,
+          level,
+          ids,
+          action,
+        });
+        if (r.errors?.length) {
+          modal.warning({ title: `平台返回部分失败（${r.errors.length} 条）`, content: JSON.stringify(r.errors).slice(0, 500) });
+        } else {
+          message.success(action === 'RUN' ? `已开启 ${ids.length} 个${label}` : action === 'PAUSE' ? `已暂停 ${ids.length} 个${label}` : `已删除 ${ids.length} 个${label}`);
+        }
+        setSelIds([]);
+        void load();
+      } catch (err) {
+        modal.error({ title: '批量调整失败', content: explainError(err) });
+      } finally {
+        setBatchBusy(false);
+      }
+    };
+    if (action === 'DELETE') {
+      modal.confirm({
+        title: `删除选中的 ${ids.length} 个${label}？`,
+        content: '删除后不可恢复，其下所有层级（组/创意）会一并失效。',
+        okText: '确认删除',
+        okButtonProps: { danger: true },
+        onOk: run,
+      });
+      return;
+    }
+    await run();
+  };
+
+  /** 批量预算/出价：把「统一设为 / 按现价 ±%」算成每条的目标值 */
+  const batchTargets = useMemo(() => {
+    if (!batchKind || batchValue == null) return [];
+    const isBudget = batchKind === 'budget';
+    const out: Array<{ id: string; name: string; from: number; to: number; skip?: string }> = [];
+    for (const r of selRows) {
+      if (r.item.putStatus === 3) continue;
+      const from = isBudget ? r.item.dayBudgetYuan : r.item.bidYuan;
+      let to = from;
+      if (batchMode === 'set') to = batchValue;
+      else {
+        if (from === 0) {
+          out.push({ id: r.item.id, name: r.item.name ?? r.item.id, from, to: 0, skip: '当前为「不限/未设」，不参与比例调整' });
+          continue;
+        }
+        to = Math.round(from * (1 + batchValue / 100) * 100) / 100;
+      }
+      if (to < 0) to = 0;
+      out.push({ id: r.item.id, name: r.item.name ?? r.item.id, from, to });
+    }
+    return out;
+  }, [batchKind, batchMode, batchValue, selRows]);
+
+  const batchPreview = useMemo(
+    () =>
+      batchTargets
+        .filter((t) => !t.skip)
+        .slice(0, 3)
+        .map((t) => `${t.name}：${fmtMoney(t.from)} → ${fmtMoney(t.to)} 元`),
+    [batchTargets],
+  );
+
+  const submitBatchNumber = async () => {
+    if (!batchKind || batchValue == null) return;
+    const targets = batchTargets.filter((t) => !t.skip);
+    if (targets.length === 0) {
+      message.warning('没有可下发的行（可能都是「不限」或已删除）');
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res =
+        batchKind === 'budget'
+          ? await api.post<{ total: number; ok: number; results: Array<{ id: string; ok: boolean; message?: string }> }>(
+              '/api/manage/batch-budget',
+              {
+                advertiserId,
+                level: level === 'unit' ? 'unit' : 'campaign',
+                items: targets.map((t) => ({ id: t.id, budgetYuan: t.to })),
+              },
+            )
+          : await api.post<{ total: number; ok: number; results: Array<{ id: string; ok: boolean; message?: string }> }>(
+              '/api/manage/batch-bid',
+              { advertiserId, items: targets.map((t) => ({ unitId: t.id, bidYuan: t.to })) },
+            );
+      reportBatch(batchKind === 'budget' ? '批量改预算' : '批量改出价', res);
+      setBatchKind(null);
+      setSelIds([]);
+      void load();
+    } catch (err) {
+      modal.error({ title: '批量下发失败', content: explainError(err) });
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  /** 批量改名预览 & 下发 */
+  const renameTargets = useMemo(() => {
+    return selRows
+      .filter((r) => r.item.putStatus !== 3)
+      .map((r) => {
+        const oldName = r.item.name ?? '';
+        let nextName = oldName;
+        if (renameMode === 'prefix') nextName = `${renameA}${oldName}`;
+        else if (renameMode === 'suffix') nextName = `${oldName}${renameA}`;
+        else nextName = renameA ? oldName.split(renameA).join(renameB) : oldName;
+        return { id: r.item.id, oldName, nextName: nextName.slice(0, 100) };
+      })
+      .filter((t) => t.nextName && t.nextName !== t.oldName);
+  }, [selRows, renameMode, renameA, renameB]);
+
+  const submitBatchRename = async () => {
+    if (renameTargets.length === 0) {
+      message.warning('没有需要改名的行（名字没变化或都是已删除）');
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res = await api.post<{ total: number; ok: number; results: Array<{ id: string; ok: boolean; message?: string }> }>(
+        '/api/manage/batch-rename',
+        { advertiserId, level, items: renameTargets.map((t) => ({ id: t.id, name: t.nextName })) },
+      );
+      reportBatch('批量改名', res);
+      setRenameOpen(false);
+      setSelIds([]);
+      void load();
+    } catch (err) {
+      modal.error({ title: '批量改名失败', content: explainError(err) });
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -785,12 +1167,93 @@ export function AccountDrawer({
           </Tooltip>
         )}
       </Space>
+
+      {/* 多选后的批量操作条：平台能批量做的都放这里（状态批量、出价/预算/改名逐条下发） */}
+      {selIds.length > 0 && !readOnly && (
+        <div
+          style={{
+            display: 'flex',
+            gap: 8,
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            marginBottom: 8,
+            padding: '6px 10px',
+            borderRadius: 8,
+            background: 'rgba(83,74,183,.06)',
+          }}
+        >
+          <Typography.Text style={{ fontSize: 12 }}>
+            已选 {selIds.length} 个{LEVEL_LABEL[level]}
+          </Typography.Text>
+          <Button size="small" loading={batchBusy} onClick={() => void doBatchStatus('RUN')}>
+            批量开启
+          </Button>
+          <Button size="small" loading={batchBusy} onClick={() => void doBatchStatus('PAUSE')}>
+            批量暂停
+          </Button>
+          {level !== 'creative' && (
+            <Button
+              size="small"
+              type="primary"
+              onClick={() => {
+                setBatchMode('percent');
+                setBatchValue(10);
+                setBatchKind('budget');
+              }}
+            >
+              批量改预算
+            </Button>
+          )}
+          {level === 'unit' && (
+            <Button
+              size="small"
+              type="primary"
+              onClick={() => {
+                setBatchMode('percent');
+                setBatchValue(10);
+                setBatchKind('bid');
+              }}
+            >
+              批量改出价
+            </Button>
+          )}
+          <Button
+            size="small"
+            onClick={() => {
+              setRenameMode('suffix');
+              setRenameA('');
+              setRenameB('');
+              setRenameOpen(true);
+            }}
+          >
+            批量改名
+          </Button>
+          <Button size="small" danger loading={batchBusy} onClick={() => void doBatchStatus('DELETE')}>
+            批量删除
+          </Button>
+          <Button size="small" type="text" onClick={() => setSelIds([])}>
+            清空选择
+          </Button>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            出价/预算/改名平台没有批量接口，逐条下发并逐条回报
+          </Typography.Text>
+        </div>
+      )}
+
       <Table<DrillRow>
         rowKey={(r) => r.item.id}
         size="small"
         columns={columns}
         dataSource={rows}
         loading={loading}
+        rowSelection={{
+          selectedRowKeys: selIds,
+          onChange: (keys) => setSelIds(keys.map(String)),
+          preserveSelectedRowKeys: true,
+          columnWidth: 36,
+          // 已删除的行、代投只读账户不可勾选
+          getCheckboxProps: (r) => ({ disabled: readOnly || r.item.putStatus === 3 }),
+        }}
         locale={{
           emptyText:
             level === 'creative'
@@ -842,6 +1305,55 @@ export function AccountDrawer({
           onSave={(s) => void saveSchedule(s)}
         />
       )}
+
+      {batchKind && (
+        <BatchNumberModal
+          open
+          title={`批量改${batchKind === 'bid' ? '出价' : '预算'} —— 已选 ${selIds.length} 个${LEVEL_LABEL[level]}`}
+          unitLabel={batchKind === 'bid' ? '出价' : '日预算'}
+          mode={batchMode}
+          value={batchValue}
+          preview={batchPreview}
+          saving={batchBusy}
+          note={
+            batchKind === 'bid'
+              ? '组出价下限：CPC 0.2 元、OCPC/OCPM 行为 1 元、激活 5 元；不得高于组预算。逐条下发，个别失败会列出来。'
+              : level === 'campaign'
+                ? '计划预算下限 500 元（0 = 不限），且不得低于「当日花费 120% 与改前预算的较小者」、不得低于组出价。'
+                : '组预算下限 100 元（0 = 不限），且不得低于当日花费的 120%、不得低于组出价。'
+          }
+          extra={
+            batchTargets.some((t) => t.skip) ? (
+              <Typography.Text type="warning" style={{ fontSize: 11 }}>
+                {batchTargets.filter((t) => t.skip).length} 条当前为「不限/未设出价」，不参与比例调整，将被跳过
+              </Typography.Text>
+            ) : null
+          }
+          onModeChange={(m) => {
+            setBatchMode(m);
+            setBatchValue(m === 'percent' ? 10 : 0);
+          }}
+          onValueChange={setBatchValue}
+          onCancel={() => setBatchKind(null)}
+          onConfirm={() => void submitBatchNumber()}
+        />
+      )}
+
+      <BatchRenameModal
+        open={renameOpen}
+        levelLabel={LEVEL_LABEL[level]}
+        count={selIds.length}
+        mode={renameMode}
+        textA={renameA}
+        textB={renameB}
+        preview={renameTargets.slice(0, 3).map((t) => `${t.oldName || '(未命名)'} → ${t.nextName}`)}
+        saving={batchBusy}
+        onModeChange={setRenameMode}
+        onTextAChange={setRenameA}
+        onTextBChange={setRenameB}
+        onCancel={() => setRenameOpen(false)}
+        onConfirm={() => void submitBatchRename()}
+      />
     </Drawer>
   );
 }
