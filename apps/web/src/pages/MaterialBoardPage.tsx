@@ -845,50 +845,84 @@ function MaterialLibraryPanel({ accounts }: { accounts: AccountSummary[] }) {
     }
   };
 
-  /* 本地上传（与创编页「选择素材」弹窗同一接口：裸二进制直传账户素材库） */
+  /* 本地上传：支持多选（可一次选中一个文件夹里的多个视频），逐个串行上传 */
   const [uploading, setUploading] = useState(false);
   const [percent, setPercent] = useState(0);
   const [uploadName, setUploadName] = useState('');
-  /** 上传后是否同步到账户绑定的快手号主页（shield_backward_switch） */
-  const [pushToProfile, setPushToProfile] = useState(false);
+  const [uploadQueue, setUploadQueue] = useState({ done: 0, total: 0 });
+  /** 上传后是否同步到账户绑定的快手号主页（shield_backward_switch）；默认勾选 */
+  const [pushToProfile, setPushToProfile] = useState(true);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const handleFile = async (file: File | undefined) => {
-    if (!file) return;
+
+  const handleFiles = async (picked: File[]) => {
+    if (!picked.length) return;
     if (!advertiserId) {
       message.warning('请先选择账户，再上传素材');
       return;
     }
-    if (file.size > VIDEO_MAX_BYTES) {
-      message.error(`文件 ${(file.size / 1024 / 1024).toFixed(1)}MB，超过 500MB 上限`);
-      return;
+    const accepted: File[] = [];
+    const rejected: string[] = [];
+    for (const f of picked) {
+      if (!/\.(mp4|mov|webm)$/i.test(f.name)) {
+        rejected.push(`${f.name}（不是 mp4/mov/webm）`);
+      } else if (f.size > VIDEO_MAX_BYTES) {
+        rejected.push(`${f.name}（${(f.size / 1024 / 1024).toFixed(1)}MB，超过 500MB）`);
+      } else {
+        accepted.push(f);
+      }
     }
-    if (!/\.(mp4|mov|webm)$/i.test(file.name)) {
-      message.error('只支持 mp4 / mov / webm 视频文件');
-      return;
+    if (rejected.length) {
+      message.warning(`已跳过 ${rejected.length} 个文件：${rejected.slice(0, 3).join('、')}${rejected.length > 3 ? ' …' : ''}`);
     }
+    if (!accepted.length) return;
+
     setUploading(true);
-    setPercent(0);
-    setUploadName(file.name);
-    try {
-      const name = file.name.replace(/\.[^.]+$/, '').slice(0, 50);
-      const res = await uploadBinary<{ photoId: string; sizeBytes: number }>(
-        `/api/plan/assets/videos/upload?advertiserId=${encodeURIComponent(
-          advertiserId,
-        )}&name=${encodeURIComponent(name)}&pushToProfile=${pushToProfile ? '1' : '0'}`,
-        file,
-        { fileName: file.name, onProgress: (p) => setPercent(p.percent) },
-      );
-      message.success(
-        `「${name}」已上传到账户素材库${pushToProfile ? '，并同步到快手主页' : '（未同步主页）'}`,
-      );
-      void loadLibrary(true);
-      setPreviewId(res.photoId);
-    } catch (err) {
-      modal.error({ title: '上传失败', content: explainError(err) });
-    } finally {
-      setUploading(false);
+    setUploadQueue({ done: 0, total: accepted.length });
+    const failed: string[] = [];
+    let lastPhotoId = '';
+    for (let i = 0; i < accepted.length; i += 1) {
+      const file = accepted[i];
       setPercent(0);
-      setUploadName('');
+      setUploadName(file.name);
+      try {
+        const name = file.name.replace(/\.[^.]+$/, '').slice(0, 50);
+        const res = await uploadBinary<{ photoId: string; sizeBytes: number }>(
+          `/api/plan/assets/videos/upload?advertiserId=${encodeURIComponent(
+            advertiserId,
+          )}&name=${encodeURIComponent(name)}&pushToProfile=${pushToProfile ? '1' : '0'}`,
+          file,
+          { fileName: file.name, onProgress: (p) => setPercent(p.percent) },
+        );
+        lastPhotoId = res.photoId;
+      } catch (err) {
+        failed.push(`${file.name}：${explainError(err)}`);
+      }
+      setUploadQueue({ done: i + 1, total: accepted.length });
+    }
+    setUploading(false);
+    setPercent(0);
+    setUploadName('');
+    setUploadQueue({ done: 0, total: 0 });
+    void loadLibrary(true);
+    if (lastPhotoId) setPreviewId(lastPhotoId);
+
+    const okCount = accepted.length - failed.length;
+    if (failed.length === 0) {
+      message.success(
+        `已上传 ${okCount} 个视频到账户素材库${pushToProfile ? '，并同步到快手主页' : '（未同步主页）'}`,
+      );
+    } else {
+      modal.warning({
+        title: `上传完成：成功 ${okCount} 个，失败 ${failed.length} 个`,
+        width: 560,
+        content: (
+          <div style={{ maxHeight: 240, overflow: 'auto', fontSize: 13, lineHeight: 1.7 }}>
+            {failed.map((f) => (
+              <div key={f}>{f}</div>
+            ))}
+          </div>
+        ),
+      });
     }
   };
 
@@ -972,11 +1006,12 @@ function MaterialLibraryPanel({ accounts }: { accounts: AccountSummary[] }) {
           ref={fileRef}
           type="file"
           accept="video/mp4,video/quicktime,video/webm"
+          multiple
           style={{ display: 'none' }}
           onChange={(e) => {
-            const f = e.target.files?.[0];
+            const files = Array.from(e.target.files ?? []);
             e.currentTarget.value = '';
-            void handleFile(f);
+            void handleFiles(files);
           }}
         />
         <Button
@@ -986,21 +1021,21 @@ function MaterialLibraryPanel({ accounts }: { accounts: AccountSummary[] }) {
           disabled={!writable}
           title={
             writable
-              ? '从本机选择视频，上传到该账户素材库'
+              ? '选择视频上传到该账户素材库（可多选：按住 Ctrl/Shift 或在文件夹里框选）'
               : current?.readOnly
                 ? '该账户在代投白名单内，禁止上传'
                 : '先选择账户'
           }
           onClick={() => fileRef.current?.click()}
         >
-          {uploading ? '上传中' : '上传本地视频'}
+          {uploading ? `上传中 ${uploadQueue.done}/${uploadQueue.total}` : '上传本地视频'}
         </Button>
         <Checkbox
           checked={pushToProfile}
           disabled={!writable || uploading}
           onChange={(e) => setPushToProfile(e.target.checked)}
         >
-          <Tooltip title="勾选后，本次上传的视频会自动同步到该账户绑定的快手号个人主页（shield_backward_switch=true）；不勾选则屏蔽、不上主页">
+          <Tooltip title="默认勾选：上传的视频会同步到该账户绑定的快手号个人主页（shield_backward_switch=true）；取消勾选则屏蔽、不上主页">
             上传后同步到快手主页
           </Tooltip>
         </Checkbox>
@@ -1033,16 +1068,22 @@ function MaterialLibraryPanel({ accounts }: { accounts: AccountSummary[] }) {
       {uploading && (
         <div style={{ marginBottom: 10 }}>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            正在上传 {uploadName} 到账户素材库（大文件请勿关闭页面）
+            正在上传 第 {Math.min(uploadQueue.done + 1, uploadQueue.total)} / {uploadQueue.total} 个：{uploadName}（大文件请勿关闭页面）
           </Typography.Text>
-          <Progress percent={percent} size="small" status="active" />
+          <Progress
+            percent={Math.round(
+              ((uploadQueue.done + percent / 100) / Math.max(1, uploadQueue.total)) * 100,
+            )}
+            size="small"
+            status="active"
+          />
         </div>
       )}
 
       <Typography.Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 8 }}>
         这里是账户素材库，共 {filtered.length} 个素材；消耗为素材维度实时口径，平台仅开放近 7 天。
         {itemsSavedAt && <> 列表缓存于 {dayjs(itemsSavedAt).format('HH:mm:ss')}，点「刷新 / 同步素材」更新。</>}
-        上传后即可在「上计划 → 选择素材」里直接勾选使用。
+        上传后即可在「上计划 → 选择素材」里直接勾选使用；上传支持一次多选（文件夹里按住 Ctrl / Shift 或框选）。
       </Typography.Text>
 
       {itemsLoading && items.length === 0 ? (
