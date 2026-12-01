@@ -18,7 +18,6 @@ import {
   Empty,
   Input,
   Modal,
-  Popconfirm,
   Segmented,
   Select,
   Space,
@@ -465,9 +464,10 @@ export default function CommentCenterPage() {
     });
   };
 
-  /* ---------------- 一键回复（按类型套模板） ---------------- */
+  /* ---------------- 一键回复（当前筛选范围内全量，按类型套模板） ---------------- */
 
-  const [quickBusy, setQuickBusy] = useState<string | null>(null);
+  const [quickAllOpen, setQuickAllOpen] = useState(false);
+  const [quickAllBusy, setQuickAllBusy] = useState(false);
 
   /** 发一条回复（单条/一键共用） */
   const sendReplyOne = async (row: CommentRow, content: string): Promise<boolean> => {
@@ -497,15 +497,95 @@ export default function CommentCenterPage() {
     return false;
   };
 
-  /** 一键回复：自动分类 → 取该类启用模板 → 确认后直接发 */
-  const quickReply = async (row: CommentRow, tpl: ReplyTemplate) => {
-    setQuickBusy(rowKeyOf(row));
+  /**
+   * 一键回复的目标：当前筛选结果里「还没回复、没被屏蔽、不是只读账户、不是负向/同行引流」的评论。
+   * 负向与同行引流不在这里纠缠 —— 交给「一键屏蔽负向」。
+   */
+  const quickAllTargets = useMemo(
+    () =>
+      filteredRows.filter(
+        (r) =>
+          r.replyStatus !== 2 &&
+          r.shieldStatus !== 2 &&
+          !readOnlySet.has(r.advertiserId) &&
+          shieldVerdict(r.content).kind === null,
+      ),
+    [filteredRows, readOnlySet],
+  );
+
+  /** 本次会被跳过的明细（弹窗里如实说明，避免「为什么只回了 N 条」的疑惑） */
+  const quickAllSkipped = useMemo(
+    () => ({
+      blocked: filteredRows.filter((r) => r.shieldStatus !== 2 && shieldVerdict(r.content).kind !== null).length,
+      shielded: filteredRows.filter((r) => r.shieldStatus === 2).length,
+      replied: filteredRows.filter((r) => r.replyStatus === 2 && r.shieldStatus !== 2).length,
+      readOnly: filteredRows.filter((r) => readOnlySet.has(r.advertiserId) && r.shieldStatus !== 2).length,
+    }),
+    [filteredRows, readOnlySet],
+  );
+
+  /** 分类分布：每类多少条、用哪条模板 */
+  const quickAllPreview = useMemo(() => {
+    const map = new Map<CommentCategory, { count: number; tpl: ReplyTemplate | null }>();
+    for (const r of quickAllTargets) {
+      const cat = classifyComment(r.content).category;
+      const cur = map.get(cat) ?? { count: 0, tpl: pickTemplate(templates, cat) };
+      cur.count += 1;
+      cur.tpl = pickTemplate(templates, cat);
+      map.set(cat, cur);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[1].count - a[1].count);
+  }, [quickAllTargets, templates]);
+
+  const quickAllMissingTpl = quickAllTargets.length - quickAllPreview.reduce((n, [, v]) => n + (v.tpl ? v.count : 0), 0);
+  const quickAllRisky = quickAllPreview.filter(([, v]) => v.tpl && !lintTemplate(v.tpl.content).ok).length;
+
+  const openQuickAll = () => {
+    if (quickAllTargets.length === 0) {
+      message.info('当前筛选范围内没有待回复的评论（负向/同行引流不自动回复，可先切到「未回复」看看）');
+      return;
+    }
+    setQuickAllOpen(true);
+  };
+
+  /** 一次性回复当前范围内的待回复评论：分类 → 套该类模板 → 批量下发 */
+  const submitQuickAll = async () => {
+    const items: Array<{ row: CommentRow; content: string }> = [];
+    for (const r of quickAllTargets) {
+      const tpl = pickTemplate(templates, classifyComment(r.content).category);
+      if (tpl) items.push({ row: r, content: tpl.content });
+    }
+    if (items.length === 0) {
+      message.warning('没有可用模板：请先在「回复模板」里启用至少一条模板（含「其他」兜底）');
+      return;
+    }
+    setQuickAllBusy(true);
     try {
-      await sendReplyOne(row, tpl.content);
+      const res = await api.post<{
+        results: Array<{ advertiserId: string; commentId: string; ok: boolean; message?: string }>;
+        ok: number;
+        total: number;
+      }>('/api/comment/reply-batch', {
+        items: items.map(({ row, content }) => ({
+          advertiserId: row.advertiserId,
+          commentId: row.commentId,
+          photoId: row.photoId,
+          photoAuthorId: row.photoAuthorId,
+          replyToUserId: row.authorId,
+          content,
+        })),
+      });
+      if (res.ok === res.total) {
+        message.success(`已回复 ${res.ok} 条评论`);
+      } else {
+        theFailed(res.results);
+      }
+      setQuickAllOpen(false);
+      await refetch();
     } catch (err) {
       message.error(explainError(err));
     } finally {
-      setQuickBusy(null);
+      setQuickAllBusy(false);
     }
   };
 
@@ -734,65 +814,13 @@ export default function CommentCenterPage() {
     {
       title: '操作',
       key: 'op',
-      width: 300,
+      width: 220,
       render: (_, r) => {
         const readOnly = readOnlySet.has(r.advertiserId);
-        const cls = classifyComment(r.content);
-        const tpl = pickTemplate(templates, cls.category);
-        const lint = tpl ? lintTemplate(tpl.content) : { ok: true, issues: [] as string[] };
-        // 负向 / 同行引流一律不自动回复（手动「回复」仍保留，人工判断可以回）
-        const verdict = shieldVerdict(r.content);
-        const blocked = verdict.kind !== null;
         // 已屏蔽的评论用户看不到，回复没有意义
         const shielded = r.shieldStatus === 2;
         return (
           <Space size={2} wrap>
-            <Popconfirm
-              disabled={readOnly || !tpl || blocked || shielded}
-              title={tpl ? `用「${tpl.name}」一键回复？` : '没有可用模板'}
-              description={
-                tpl ? (
-                  <div style={{ maxWidth: 340, fontSize: 12, lineHeight: 1.6 }}>
-                    <div style={{ color: 'rgba(128,128,128,.9)', marginBottom: 4 }}>
-                      {categoryMeta(cls.category).label} · 将发送：
-                    </div>
-                    {tpl.content}
-                    {!lint.ok && (
-                      <div style={{ color: '#A32D2D', marginTop: 6 }}>
-                        ⚠️ 该模板命中风险词（{lint.issues.join('、')}），建议先改模板
-                      </div>
-                    )}
-                  </div>
-                ) : null
-              }
-              okText="发送"
-              cancelText="取消"
-              onConfirm={() => tpl && void quickReply(r, tpl)}
-            >
-              <Tooltip
-                title={
-                  readOnly
-                    ? '代投白名单账户只读'
-                    : shielded
-                      ? '已屏蔽，无需回复'
-                      : blocked
-                        ? `${verdict.label}：这类不自动回复，直接屏蔽更合适`
-                        : tpl
-                          ? '按评论类型自动套模板并发送'
-                          : '模板里没有可用的兜底模板'
-                }
-              >
-                <Button
-                  size="small"
-                  type="link"
-                  icon={<ThunderboltOutlined />}
-                  disabled={readOnly || !tpl || blocked || shielded}
-                  loading={quickBusy === rowKeyOf(r)}
-                >
-                  一键回复
-                </Button>
-              </Tooltip>
-            </Popconfirm>
             <Tooltip title={readOnly ? '代投白名单账户只读' : shielded ? '已屏蔽，无需回复' : '手写回复'}>
               <Button
                 size="small"
@@ -853,6 +881,11 @@ export default function CommentCenterPage() {
           <Button icon={<SettingOutlined />} onClick={() => setTemplateOpen(true)}>
             回复模板
           </Button>
+          <Tooltip title="按评论类型自动套模板，回复当前筛选范围内所有未回复的评论（负向/同行引流会跳过，走屏蔽）">
+            <Button type="primary" icon={<ThunderboltOutlined />} onClick={openQuickAll}>
+              一键回复{quickAllTargets.length > 0 ? `（${quickAllTargets.length}）` : ''}
+            </Button>
+          </Tooltip>
           <Tooltip title="负面 + 同行引流 + 竞品拉踩 + 辱骂 + 灰产 + 外链刷屏 + 维权举报，一次性筛出来屏蔽（可先核对清单）">
             <Button
               danger
@@ -1016,6 +1049,82 @@ export default function CommentCenterPage() {
         pagination={{ pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
         scroll={{ x: 1580 }}
       />
+
+      {/* 一键回复（当前筛选范围内全量） */}
+      <Modal
+        open={quickAllOpen}
+        width={640}
+        title={`一键回复（${quickAllTargets.length} 条）`}
+        okText={`确认回复 ${quickAllTargets.length} 条`}
+        cancelText="取消"
+        confirmLoading={quickAllBusy}
+        onOk={() => void submitQuickAll()}
+        onCancel={() => setQuickAllOpen(false)}
+      >
+        <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+          <div style={{ color: 'rgba(128,128,128,.95)', marginBottom: 10 }}>
+            按每条评论的类型自动套对应模板发送（不是整批发同一句，避免被一眼看出批量）。已屏蔽、已回复、代投只读账户不会重复回。
+          </div>
+
+          {quickAllPreview.map(([cat, v]) => {
+            const meta = categoryMeta(cat);
+            const lint = v.tpl ? lintTemplate(v.tpl.content) : null;
+            return (
+              <div key={cat} style={{ marginBottom: 10 }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                  <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                    {meta.label}
+                  </Tag>
+                  <b>{v.count} 条</b>
+                  <span style={{ color: 'rgba(128,128,128,.95)' }}>
+                    {v.tpl ? `模板：${v.tpl.name}` : '没有可用模板，这类会被跳过'}
+                  </span>
+                  {lint && !lint.ok && (
+                    <Tag color="red" style={{ marginInlineEnd: 0 }}>
+                      风险词：{lint.issues.join('、')}
+                    </Tag>
+                  )}
+                </div>
+                {v.tpl && (
+                  <div
+                    style={{
+                      marginTop: 2,
+                      paddingLeft: 2,
+                      color: 'rgba(128,128,128,.95)',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {v.tpl.content}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          <div style={{ marginTop: 4, paddingTop: 8, borderTop: '1px solid rgba(128,128,128,.18)' }}>
+            本次跳过：
+            {quickAllSkipped.blocked > 0 && <span>负向/同行引流 {quickAllSkipped.blocked} 条（建议走「一键屏蔽负向」）；</span>}
+            {quickAllSkipped.shielded > 0 && <span>已屏蔽 {quickAllSkipped.shielded} 条；</span>}
+            {quickAllSkipped.readOnly > 0 && <span>代投只读账户 {quickAllSkipped.readOnly} 条；</span>}
+            {quickAllSkipped.replied > 0 && <span>已回复 {quickAllSkipped.replied} 条；</span>}
+            {quickAllSkipped.blocked + quickAllSkipped.shielded + quickAllSkipped.readOnly + quickAllSkipped.replied === 0 &&
+              '无'}
+          </div>
+
+          {quickAllMissingTpl > 0 && (
+            <div style={{ marginTop: 6, color: '#A32D2D' }}>
+              ⚠️ 有 {quickAllMissingTpl} 条没有匹配到模板（该分类未启用且无「其他」兜底），会被跳过。
+            </div>
+          )}
+          {quickAllRisky > 0 && (
+            <div style={{ marginTop: 6, color: '#A32D2D' }}>
+              ⚠️ 有 {quickAllRisky} 类模板命中风险词（外链/联系方式等），可能被平台处理，建议先去「回复模板」改掉。
+            </div>
+          )}
+        </div>
+      </Modal>
 
       {/* 一键屏蔽负向 */}
       <Modal
