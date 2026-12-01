@@ -108,4 +108,5 @@ app-key 三级读取：`ADS_QA_APP_KEY` → `<DATA_DIR>/qingsong.json`（页面�
 ## 评论区（2026-11-30）
 MAPI 评论接口可用：list / tree / reply / shield / setTop / cancelTop（`/rest/openapi/v1/comment/*`）。
 ⚠️ page_size **上限 100**，传 200 静默返回 total_count=0。同一快手号跨账户投放同一视频时 comment_id 相同 → 必须按 comment_id 去重（否则 5 户 5 份）。
+⚠️ **自己发的回复也会出现在 list 里**（`comment_author_id == photo_author_id`，其自身 reply_status=1）→ 必须剔除，否则「未回复」虚高、出现「回复自己」；被回复的一级评论 reply_status 会正确置 2。tree 保留但打 isSelf。
 只覆盖广告视频评论；无删除接口，屏蔽单向不可解。工作台入口：左侧「评论区」`/comments`（模块 `apps/server/src/modules/comment`）。

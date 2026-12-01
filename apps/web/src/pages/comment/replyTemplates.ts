@@ -140,6 +140,12 @@ const KEYWORDS: Record<Exclude<CommentCategory, 'other'>, Array<[string, number]
     ['骗', 3], ['垃圾', 3], ['坑', 2], ['闪退', 4], ['卡顿', 3], ['卡死', 3], ['退款', 4],
     ['举报', 3], ['假的', 3], ['失望', 2], ['差评', 3], ['无语', 2], ['封号', 4], ['外挂', 3],
     ['退钱', 4], ['什么破', 4], ['根本', 1],
+    // 2026-12-01 补：常见「质疑真实 / 体验差」说法
+    ['别信', 4], ['骗人', 4], ['智商税', 4], ['割韭菜', 4], ['骗钱', 4], ['坑钱', 4],
+    ['太假', 3], ['假的吧', 4], ['水军', 3], ['托', 1], ['狗托', 4], ['难用', 3], ['废', 1],
+    ['辣鸡', 4], ['恶心', 2], ['垃圾东西', 4], ['坑人', 4], ['不靠谱', 3], ['翻车', 3],
+    ['卸载', 3], ['秒退', 4], ['进不去', 3], ['打不开', 4], ['充不进', 4], ['掉线', 3],
+    ['不如', 1], ['白给', 2], ['浪费', 2], ['骗子', 4],
   ],
   praise: [
     ['太强', 3], ['牛逼', 3], ['厉害', 2], ['好用', 3], ['真香', 3], ['支持', 2],
@@ -148,6 +154,9 @@ const KEYWORDS: Record<Exclude<CommentCategory, 'other'>, Array<[string, number]
   competitor: [
     ['加我', 3], ['微信', 4], ['weixin', 4], ['vx', 3], ['qq', 3], ['扣扣', 3],
     ['电话', 3], ['代练', 3], ['接单', 3], ['合作', 1], ['代理', 2], ['私聊', 2], ['推广', 2],
+    // 2026-12-01 补：同行拉人常见话术（阈值≥3 才算，避免「关注我」这类误伤太狠）
+    ['来我直播间', 4], ['我这边有', 3], ['我这边更', 4], ['关注我', 3], ['进群', 3], ['加群', 3],
+    ['看我主页', 3], ['私信我', 3], ['我这便宜', 4],
   ],
 };
 
@@ -188,6 +197,89 @@ export function pickTemplate(list: ReplyTemplate[], category: CommentCategory): 
   const fallback = list.filter((t) => t.enabled && t.category === 'other');
   return fallback[0] ?? null;
 }
+
+/* ---------------- 「该不该屏蔽」判定 ---------------- */
+
+/**
+ * 负面评论的细分类型（比模板分类更细，专门给「一键屏蔽」用）。
+ *
+ * 平台侧说明（2026-12-01 核实文档）：磁力引擎后台「评论管理」有「评论类型=负面」筛选，
+ * 但**开放接口 comment/list 不返回任何情绪/负面标记**（返回字段只有 reply_status、
+ * shield_status、shield_type 等）。`shield_type` 是「屏蔽方式」：1=评论内容关键词（平台自动）、
+ * 3=手动屏蔽、4=平台侧隐藏，跟负面判定无关。
+ * → 所以「平台判定的负面」在 API 上取不到，只能靠本地关键词规则近似；本函数就是这套规则。
+ */
+export type ShieldKind = 'competitor' | 'rival' | 'negative' | 'abuse' | 'scam' | 'spam' | 'complaint';
+
+export interface ShieldKindMeta {
+  key: ShieldKind;
+  label: string;
+  color: string;
+  hint: string;
+}
+
+export const SHIELD_KINDS: ShieldKindMeta[] = [
+  { key: 'competitor', label: '同行引流', color: 'volcano', hint: '加微信/QQ、代练接单、来我直播间、进群、看我主页' },
+  { key: 'rival', label: '竞品拉踩', color: 'geekblue', hint: '点名竞品平台（东东/螃蟹/交易猫…）或"比你们家强"' },
+  { key: 'negative', label: '负面差评', color: 'red', hint: '假的/骗子/智商税/垃圾/闪退/退钱/别信' },
+  { key: 'abuse', label: '辱骂攻击', color: 'magenta', hint: '傻逼/脑残/智障/尼玛/滚 等人身攻击' },
+  { key: 'scam', label: '灰产诈骗', color: 'purple', hint: '卖挂卖号、免费领福利、拉群、刷单、代练上分' },
+  { key: 'spam', label: '联系方式/外链', color: 'orange', hint: '手机号、网址、二维码、"加V"等站外引流' },
+  { key: 'complaint', label: '维权举报', color: 'gold', hint: '举报/315/消协/起诉/律师/曝光' },
+];
+
+export const shieldKindMeta = (k: ShieldKind): ShieldKindMeta =>
+  SHIELD_KINDS.find((s) => s.key === k) ?? SHIELD_KINDS[0];
+
+/**
+ * 竞品/同行平台名（点名竞品即视为拉踩）。
+ * 这一行最容易变，后续可以做成设置项；先按当前实际出现的写死。
+ */
+const RIVAL_BRANDS = ['东东', '螃蟹', '交易猫', '5173', '淘手游', '氪金兽', '悠悠有品'];
+
+/** 强特征规则：命中即屏蔽（不依赖分类打分） */
+const SHIELD_PATTERNS: Array<{ key: ShieldKind; re: RegExp; label: string }> = [
+  { key: 'abuse', re: /(傻[逼比b]|沙比|煞笔|傻缺|脑残|智障|弱智|尼玛|你妈|草泥马|去死|狗东西|贱人|滚蛋|滚出|吃屎|废物)/i, label: '辱骂' },
+  { key: 'scam', re: /(卖挂|买挂|卖号|买号|收号|出售账号|刷单|免费领|领福利|私信领|加群|进群|qq群|微信群|代练上分|包上分|接单|外挂|脚本|破解)/i, label: '灰产' },
+  { key: 'spam', re: /(https?:\/\/|www\.|\.com|\.cn|\.net|1[3-9]\d{9}|加v|vx[:：]|扫码|二维码)/i, label: '联系方式/外链' },
+  { key: 'complaint', re: /(举报|投诉|315|消协|工商局|起诉|律师函|维权|曝光|报警)/, label: '维权举报' },
+  { key: 'rival', re: new RegExp(`(${RIVAL_BRANDS.join('|')})`), label: '点名竞品' },
+];
+
+export interface ShieldVerdict {
+  /** null = 不建议屏蔽 */
+  kind: ShieldKind | null;
+  label: string;
+  /** 命中依据（关键词或规则名），UI 上展示给人核对 */
+  hits: string[];
+}
+
+/**
+ * 判定一条评论是否「直接屏蔽、不用回复」。
+ *
+ * 保守优先：屏蔽不可撤销（平台没有取消屏蔽接口），所以宁可漏判也不乱判——
+ * 负面/同行两类要求分类得分 ≥3，纯弱词命中（如单个「废」「托」）不算。
+ */
+export function shieldVerdict(content: string): ShieldVerdict {
+  const text = (content ?? '').trim();
+  if (!text) return { kind: null, label: '', hits: [] };
+
+  for (const p of SHIELD_PATTERNS) {
+    if (p.re.test(text)) return { kind: p.key, label: shieldKindMeta(p.key).label, hits: [p.label] };
+  }
+
+  const cls = classifyComment(text);
+  if (cls.category === 'competitor' && cls.score >= 3) {
+    return { kind: 'competitor', label: shieldKindMeta('competitor').label, hits: cls.hits };
+  }
+  if (cls.category === 'negative' && cls.score >= 3) {
+    return { kind: 'negative', label: shieldKindMeta('negative').label, hits: cls.hits };
+  }
+  return { kind: null, label: '', hits: [] };
+}
+
+/** 便捷布尔版 */
+export const isShieldWorthy = (content: string): boolean => shieldVerdict(content).kind !== null;
 
 /* ---------------- 合规检查 ---------------- */
 

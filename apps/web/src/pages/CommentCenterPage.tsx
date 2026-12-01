@@ -38,14 +38,18 @@ import { api, explainError } from '../api/client';
 import { quickPresets } from '../components/QuickRanges';
 import {
   CATEGORIES,
+  SHIELD_KINDS,
   categoryMeta,
   classifyComment,
+  shieldKindMeta,
+  shieldVerdict,
   lintTemplate,
   loadTemplates,
   pickTemplate,
   saveTemplates,
   type CommentCategory,
   type ReplyTemplate,
+  type ShieldKind,
 } from './comment/replyTemplates';
 import { TemplateDrawer } from './comment/TemplateDrawer';
 
@@ -241,6 +245,45 @@ export default function CommentCenterPage() {
 
   const [batchBusy, setBatchBusy] = useState(false);
 
+  /** 真正下发批量屏蔽（按账户分组由服务端处理），返回是否全部成功 */
+  async function runShieldBatch(targets: CommentRow[]): Promise<void> {
+    setBatchBusy(true);
+    try {
+      const res = await api.post<{
+        shielded: number;
+        requested: number;
+        failures: Array<{ advertiserId: string; count: number; message: string }>;
+      }>('/api/comment/shield-batch', {
+        items: targets.map((r) => ({
+          advertiserId: r.advertiserId,
+          commentId: r.commentId,
+          photoId: r.photoId,
+        })),
+      });
+      if (res.failures?.length) {
+        modal.warning({
+          title: `已屏蔽 ${res.shielded} 条，${res.failures.length} 个账户失败`,
+          content: (
+            <div style={{ fontSize: 13 }}>
+              {res.failures.map((f) => (
+                <div key={f.advertiserId}>
+                  {f.advertiserId}（{f.count} 条）：{f.message}
+                </div>
+              ))}
+            </div>
+          ),
+        });
+      } else {
+        message.success(`已屏蔽 ${res.shielded} 条评论`);
+      }
+      setSelectedKeys([]);
+      await refetch();
+      if (thread) void loadThread(thread, true);
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
   /** 批量屏蔽：跳过已屏蔽的，按账户分组由服务端下发 */
   const doBatchShield = () => {
     const targets = selectedRows.filter((r) => r.shieldStatus !== 2);
@@ -273,47 +316,46 @@ export default function CommentCenterPage() {
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: async () => {
-        setBatchBusy(true);
         try {
-          const res = await api.post<{
-            shielded: number;
-            requested: number;
-            failures: Array<{ advertiserId: string; count: number; message: string }>;
-          }>('/api/comment/shield-batch', {
-            items: targets.map((r) => ({
-              advertiserId: r.advertiserId,
-              commentId: r.commentId,
-              photoId: r.photoId,
-            })),
-          });
-          if (res.failures?.length) {
-            modal.warning({
-              title: `已屏蔽 ${res.shielded} 条，${res.failures.length} 个账户失败`,
-              content: (
-                <div style={{ fontSize: 13 }}>
-                  {res.failures.map((f) => (
-                    <div key={f.advertiserId}>
-                      {f.advertiserId}（{f.count} 条）：{f.message}
-                    </div>
-                  ))}
-                </div>
-              ),
-            });
-          } else {
-            message.success(`已屏蔽 ${res.shielded} 条评论`);
-          }
-          setSelectedKeys([]);
-          await refetch();
-          if (thread) void loadThread(thread, true);
+          await runShieldBatch(targets);
         } catch (err) {
           message.error(explainError(err));
           throw err;
-        } finally {
-          setBatchBusy(false);
         }
       },
     });
   };
+
+  /* ---------------- 一键屏蔽负向 ---------------- */
+
+  /** 一键屏蔽弹窗 */
+  const [negativeOpen, setNegativeOpen] = useState(false);
+
+  /**
+   * 待屏蔽候选：未屏蔽 + 非代投只读 + 命中负向规则。
+   * 平台接口不返回「负面」标记（只有后台 UI 才有该筛选项），所以这里用本地规则近似：
+   * 负面差评 / 同行引流 / 辱骂攻击 / 灰产诈骗 / 联系方式外链 / 维权举报。
+   */
+  const negativeCandidates = useMemo(
+    () =>
+      rows.filter(
+        (r) => r.shieldStatus !== 2 && !readOnlySet.has(r.advertiserId) && shieldVerdict(r.content).kind !== null,
+      ),
+    [rows, readOnlySet],
+  );
+
+  /** 按细分类型分组，弹窗里逐类展示（让人先核对再点确认） */
+  const negativeGroups = useMemo(() => {
+    const map = new Map<ShieldKind, CommentRow[]>();
+    for (const r of negativeCandidates) {
+      const kind = shieldVerdict(r.content).kind;
+      if (!kind) continue;
+      const arr = map.get(kind);
+      if (arr) arr.push(r);
+      else map.set(kind, [r]);
+    }
+    return SHIELD_KINDS.filter((k) => map.has(k.key)).map((k) => ({ meta: k, rows: map.get(k.key)! }));
+  }, [negativeCandidates]);
 
   /* ---------------- 批量回复 ---------------- */
 
@@ -338,8 +380,14 @@ export default function CommentCenterPage() {
   const batchRisky = batchPreview.filter(([, v]) => v.tpl && !lintTemplate(v.tpl.content).ok).length;
 
   const submitBatchReply = async () => {
-    const targets = selectedRows;
-    if (targets.length === 0) return;
+    // 负向 / 同行引流不在评论区纠缠：直接跳过，交给「批量屏蔽」
+    const targets = selectedRows.filter((r) => shieldVerdict(r.content).kind === null);
+    const skippedNegative = selectedRows.length - targets.length;
+    if (targets.length === 0) {
+      message.warning('选中的都是负向/同行引流评论，这类不回复，建议直接「批量屏蔽」');
+      return;
+    }
+    if (skippedNegative > 0) message.info(`已跳过 ${skippedNegative} 条负向/同行引流评论（这类走屏蔽，不回复）`);
 
     // 两种模式：整批同一段文案 / 每条按自身类型套模板（更自然，也不会被一眼看出批量）
     let items: Array<{ row: CommentRow; content: string }> = [];
@@ -639,9 +687,18 @@ export default function CommentCenterPage() {
       width: 100,
       render: (_, r) => {
         const cls = classifyComment(r.content);
-        const meta = categoryMeta(cls.category);
+        const verdict = shieldVerdict(r.content);
+        const meta = verdict.kind ? shieldKindMeta(verdict.kind) : categoryMeta(cls.category);
         return (
-          <Tooltip title={cls.hits.length ? `命中关键词：${cls.hits.join('、')}` : '未命中关键词，走「其他」兜底模板'}>
+          <Tooltip
+            title={
+              verdict.kind
+                ? `${meta.label}：${meta.hint}（命中 ${verdict.hits.join('、') || '规则'}）· 这类评论区不回复，建议屏蔽`
+                : cls.hits.length
+                  ? `命中关键词：${cls.hits.join('、')}`
+                  : '未命中关键词，走「其他」兜底模板'
+            }
+          >
             <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
               {meta.label}
             </Tag>
@@ -681,10 +738,13 @@ export default function CommentCenterPage() {
         const cls = classifyComment(r.content);
         const tpl = pickTemplate(templates, cls.category);
         const lint = tpl ? lintTemplate(tpl.content) : { ok: true, issues: [] as string[] };
+        // 负向 / 同行引流一律不自动回复（手动「回复」仍保留，人工判断可以回）
+        const verdict = shieldVerdict(r.content);
+        const blocked = verdict.kind !== null;
         return (
           <Space size={2} wrap>
             <Popconfirm
-              disabled={readOnly || !tpl}
+              disabled={readOnly || !tpl || blocked}
               title={tpl ? `用「${tpl.name}」一键回复？` : '没有可用模板'}
               description={
                 tpl ? (
@@ -705,12 +765,22 @@ export default function CommentCenterPage() {
               cancelText="取消"
               onConfirm={() => tpl && void quickReply(r, tpl)}
             >
-              <Tooltip title={readOnly ? '代投白名单账户只读' : tpl ? '按评论类型自动套模板并发送' : '模板里没有可用的兜底模板'}>
+              <Tooltip
+                title={
+                  readOnly
+                    ? '代投白名单账户只读'
+                    : blocked
+                      ? `${verdict.label}：这类不自动回复，直接屏蔽更合适`
+                      : tpl
+                        ? '按评论类型自动套模板并发送'
+                        : '模板里没有可用的兜底模板'
+                }
+              >
                 <Button
                   size="small"
                   type="link"
                   icon={<ThunderboltOutlined />}
-                  disabled={readOnly || !tpl}
+                  disabled={readOnly || !tpl || blocked}
                   loading={quickBusy === rowKeyOf(r)}
                 >
                   一键回复
@@ -771,6 +841,21 @@ export default function CommentCenterPage() {
           <Button icon={<SettingOutlined />} onClick={() => setTemplateOpen(true)}>
             回复模板
           </Button>
+          <Tooltip title="负面 + 同行引流 + 竞品拉踩 + 辱骂 + 灰产 + 外链刷屏 + 维权举报，一次性筛出来屏蔽（可先核对清单）">
+            <Button
+              danger
+              icon={<DeleteOutlined />}
+              onClick={() => {
+                if (negativeCandidates.length === 0) {
+                  message.info('当前筛选范围内没有需要屏蔽的负向评论（已屏蔽的不会重复处理）');
+                  return;
+                }
+                setNegativeOpen(true);
+              }}
+            >
+              一键屏蔽负向{negativeCandidates.length > 0 ? `（${negativeCandidates.length}）` : ''}
+            </Button>
+          </Tooltip>
           <Button icon={<ReloadOutlined />} loading={isFetching} onClick={() => void refetch()}>
             刷新
           </Button>
@@ -928,6 +1013,57 @@ export default function CommentCenterPage() {
         pagination={{ pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
         scroll={{ x: 1580 }}
       />
+
+      {/* 一键屏蔽负向 */}
+      <Modal
+        open={negativeOpen}
+        width={640}
+        title={`一键屏蔽负向评论（${negativeCandidates.length} 条）`}
+        okText={`确认屏蔽 ${negativeCandidates.length} 条`}
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+        confirmLoading={batchBusy}
+        onOk={async () => {
+          try {
+            await runShieldBatch(negativeCandidates);
+            setNegativeOpen(false);
+          } catch (err) {
+            message.error(explainError(err));
+            throw err;
+          }
+        }}
+        onCancel={() => setNegativeOpen(false)}
+      >
+        <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+          <div style={{ color: 'rgba(128,128,128,.95)', marginBottom: 10 }}>
+            平台接口（comment/list）不返回「负面」标记——磁力引擎后台的「评论类型=负面」是平台内部模型，MAPI
+            取不到。所以下面是本地规则筛出的候选，请先核对再确认。
+          </div>
+          {negativeGroups.map(({ meta, rows: groupRows }) => (
+            <div key={meta.key} style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                  {meta.label}
+                </Tag>
+                <span>× {groupRows.length}</span>
+                <span style={{ color: 'rgba(128,128,128,.95)' }}>{meta.hint}</span>
+              </div>
+              <div style={{ marginLeft: 4, color: 'rgba(128,128,128,.9)' }}>
+                {groupRows.slice(0, 3).map((r) => (
+                  <div key={rowKeyOf(r)}>
+                    · {r.nickname || '匿名用户'}：{String(r.content).slice(0, 28) || '[无文字内容]'}
+                  </div>
+                ))}
+                {groupRows.length > 3 && <div>· … 等 {groupRows.length} 条</div>}
+              </div>
+            </div>
+          ))}
+          <div style={{ marginTop: 6, borderTop: '1px solid rgba(128,128,128,.2)', paddingTop: 6 }}>
+            涉及 {new Set(negativeCandidates.map((r) => r.advertiserId)).size} 个账户；已排除「已屏蔽」与代投只读账户。
+            <b>屏蔽后不可撤销</b>——平台没有取消屏蔽的接口。
+          </div>
+        </div>
+      </Modal>
 
       {/* 批量回复弹窗 */}
       <Modal
