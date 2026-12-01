@@ -188,6 +188,16 @@ export class CommentService {
                 selfIds.add(row.commentId);
                 continue;
               }
+              /**
+               * 平台筛选不可靠，这里再兜一遍：
+               * 实测 shield_status=1（未隐藏）时，被「平台侧隐藏」(shield_type=4) 的评论
+               * 仍会照样返回（620/621 两户复现）。所以列表口径以本地字段为准，
+               * 否则「未回复」里会冒出已屏蔽的评论。
+               */
+              if (query.shieldStatus === 1 && row.shieldStatus === 2) continue;
+              if (query.shieldStatus === 2 && row.shieldStatus !== 2) continue;
+              if (query.replyStatus && row.replyStatus !== query.replyStatus) continue;
+              if (query.commentLevel && row.level !== query.commentLevel) continue;
               const hit = merged.get(row.commentId);
               if (hit) {
                 if (!hit.advertiserIds.includes(advertiserId)) {

@@ -135,9 +135,10 @@ export default function CommentCenterPage() {
   }, [usable, accountIds]);
 
   const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(6, 'day'), dayjs()]);
-  const [replyStatus, setReplyStatus] = useState<'all' | 'unreplied' | 'replied'>('all');
-  const [level, setLevel] = useState<'all' | '1' | '2'>('all');
-  const [shieldStatus, setShieldStatus] = useState<'all' | '1' | '2'>('all');
+  /** 处理状态：未回复 / 已回复 都只看「未隐藏」的；已屏蔽单独一档（原来的「全部状态」下拉已合并到这里） */
+  const [replyStatus, setReplyStatus] = useState<'all' | 'unreplied' | 'replied' | 'shielded'>('all');
+  /** 默认只看一级评论（二级评论多是楼中楼里的追问，混在列表里噪音大） */
+  const [level, setLevel] = useState<'all' | '1' | '2'>('1');
   const [keyword, setKeyword] = useState('');
   const [photoQuery, setPhotoQuery] = useState('');
 
@@ -156,19 +157,21 @@ export default function CommentCenterPage() {
   useEffect(() => {
     if (!accountIds) return;
     const t = setTimeout(() => {
+      const shieldedOnly = replyStatus === 'shielded';
       setApplied({
         ids: accountIds,
         from: range[0].startOf('day').valueOf(),
         to: range[1].endOf('day').valueOf(),
-        reply: replyStatus === 'all' ? undefined : replyStatus === 'unreplied' ? 1 : 2,
+        // 已屏蔽档不带 reply_status；未回复/已回复都强制 shield_status=1，避免已屏蔽的混进来
+        reply: shieldedOnly || replyStatus === 'all' ? undefined : replyStatus === 'unreplied' ? 1 : 2,
         level: level === 'all' ? undefined : Number(level),
-        shield: shieldStatus === 'all' ? undefined : Number(shieldStatus),
+        shield: shieldedOnly ? 2 : replyStatus === 'all' ? undefined : 1,
         keyword: keyword.trim(),
         photo: photoQuery.trim(),
       });
     }, 350);
     return () => clearTimeout(t);
-  }, [accountIds, range, replyStatus, level, shieldStatus, keyword, photoQuery]);
+  }, [accountIds, range, replyStatus, level, keyword, photoQuery]);
 
   const queryKey = applied
     ? ['comments', applied.ids.join(','), applied.from, applied.to, applied.reply, applied.level, applied.shield, applied.keyword, applied.photo]
@@ -723,8 +726,7 @@ export default function CommentCenterPage() {
       width: 150,
       render: (_, r) => (
         <Space size={4} wrap>
-          {r.replyStatus === 2 ? <Tag color="green">已回复</Tag> : <Tag color="orange">未回复</Tag>}
-          {r.shieldStatus === 2 && <Tag>已屏蔽</Tag>}
+          {r.shieldStatus === 2 ? <Tag color="default">已屏蔽</Tag> : r.replyStatus === 2 ? <Tag color="green">已回复</Tag> : <Tag color="orange">未回复</Tag>}
           {r.isTop && <Tag color="blue">置顶</Tag>}
         </Space>
       ),
@@ -741,10 +743,12 @@ export default function CommentCenterPage() {
         // 负向 / 同行引流一律不自动回复（手动「回复」仍保留，人工判断可以回）
         const verdict = shieldVerdict(r.content);
         const blocked = verdict.kind !== null;
+        // 已屏蔽的评论用户看不到，回复没有意义
+        const shielded = r.shieldStatus === 2;
         return (
           <Space size={2} wrap>
             <Popconfirm
-              disabled={readOnly || !tpl || blocked}
+              disabled={readOnly || !tpl || blocked || shielded}
               title={tpl ? `用「${tpl.name}」一键回复？` : '没有可用模板'}
               description={
                 tpl ? (
@@ -769,26 +773,34 @@ export default function CommentCenterPage() {
                 title={
                   readOnly
                     ? '代投白名单账户只读'
-                    : blocked
-                      ? `${verdict.label}：这类不自动回复，直接屏蔽更合适`
-                      : tpl
-                        ? '按评论类型自动套模板并发送'
-                        : '模板里没有可用的兜底模板'
+                    : shielded
+                      ? '已屏蔽，无需回复'
+                      : blocked
+                        ? `${verdict.label}：这类不自动回复，直接屏蔽更合适`
+                        : tpl
+                          ? '按评论类型自动套模板并发送'
+                          : '模板里没有可用的兜底模板'
                 }
               >
                 <Button
                   size="small"
                   type="link"
                   icon={<ThunderboltOutlined />}
-                  disabled={readOnly || !tpl || blocked}
+                  disabled={readOnly || !tpl || blocked || shielded}
                   loading={quickBusy === rowKeyOf(r)}
                 >
                   一键回复
                 </Button>
               </Tooltip>
             </Popconfirm>
-            <Tooltip title={readOnly ? '代投白名单账户只读' : '手写回复'}>
-              <Button size="small" type="link" icon={<MessageOutlined />} disabled={readOnly} onClick={() => openReply(r)}>
+            <Tooltip title={readOnly ? '代投白名单账户只读' : shielded ? '已屏蔽，无需回复' : '手写回复'}>
+              <Button
+                size="small"
+                type="link"
+                icon={<MessageOutlined />}
+                disabled={readOnly || shielded}
+                onClick={() => openReply(r)}
+              >
                 回复
               </Button>
             </Tooltip>
@@ -887,6 +899,7 @@ export default function CommentCenterPage() {
               { label: '全部', value: 'all' },
               { label: '未回复', value: 'unreplied' },
               { label: '已回复', value: 'replied' },
+              { label: '已屏蔽', value: 'shielded' },
             ]}
           />
           <Select
@@ -897,16 +910,6 @@ export default function CommentCenterPage() {
               { label: '全部层级', value: 'all' },
               { label: '一级评论', value: '1' },
               { label: '二级评论', value: '2' },
-            ]}
-          />
-          <Select
-            style={{ width: 118 }}
-            value={shieldStatus}
-            onChange={setShieldStatus}
-            options={[
-              { label: '全部状态', value: 'all' },
-              { label: '未隐藏', value: '1' },
-              { label: '已隐藏', value: '2' },
             ]}
           />
           <Select
