@@ -60,6 +60,9 @@ interface OptimizeCandidate {
   putStatus: number;
   target: OptimizeTarget | 'other';
   targetLabel: string;
+  /** 实际考核口径（自身目标未启用时回退） */
+  judge: OptimizeTarget;
+  judgeLabel: string;
   charge: number;
   conv: number;
   cost: number;
@@ -396,13 +399,18 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
         ),
       },
       {
-        title: '目标',
+        title: '投放目标',
         dataIndex: 'targetLabel',
-        width: 76,
+        width: 108,
         render: (v: string, r) => (
-          <Tag color={TARGET_COLOR[r.target] ?? 'default'} style={{ marginInlineEnd: 0 }}>
-            {v}
-          </Tag>
+          <div style={{ lineHeight: 1.35 }}>
+            <Tag color={TARGET_COLOR[r.target] ?? 'default'} style={{ marginInlineEnd: 0 }}>
+              {v}
+            </Tag>
+            {r.judge !== r.target && (
+              <div style={{ fontSize: 11, color: '#8c8c8c' }}>按{r.judgeLabel}考核</div>
+            )}
+          </div>
         ),
       },
       {
@@ -420,7 +428,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
         align: 'right',
         render: (v: number, r) => (
           <Space size={2}>
-            <span style={{ color: '#8c8c8c', fontSize: 11 }}>{r.targetLabel}</span>
+            <span style={{ color: '#8c8c8c', fontSize: 11 }}>{r.judgeLabel}</span>
             {r.conv === 0 ? <span style={{ color: '#cf1322' }}>0</span> : v}
             {r.conv > 0 && r.conv < 3 && (
               <Tooltip title="样本很少，建议再看一天，或把「转化数 ≥」调高">
@@ -709,7 +717,7 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
                 .map((k) => LEVEL_LABEL[k])
                 .join(' / ') || <span style={{ color: '#cf1322' }}>未选择</span>}
             </Line>
-            <Line label="目标规则">
+            <Line label="考核规则">
               <div>
                 {TARGETS.filter((t) => rules.targets[t].enabled).map((t) => {
                   const r = rules.targets[t];
@@ -724,8 +732,11 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
                   );
                 })}
                 {TARGETS.every((t) => !rules.targets[t].enabled) && (
-                  <span style={{ color: '#cf1322' }}>没有启用任何投放目标，扫描不会有结果</span>
+                  <span style={{ color: '#cf1322' }}>没有启用任何考核目标，扫描不会有结果</span>
                 )}
+                <div style={{ fontSize: 12, color: '#8c8c8c', marginTop: 2 }}>
+                  扫描覆盖全部账户；计划按自己投放目标的那套阈值判，未启用时按上面已启用口径（激活 &gt; 注册 &gt; 付费）判。
+                </div>
               </div>
             </Line>
             <Line label="保护">
@@ -784,7 +795,10 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
             />
           </Form.Item>
 
-          <Form.Item label="投放目标" tooltip="按组的转化目标分别判定：激活目标看激活数、注册目标看注册数、付费目标看付费数（平台 ocpx_action_type 180/396/190）">
+          <Form.Item
+            label="考核目标"
+            tooltip="这些是考核口径，不是扫描范围：所有账户的所有在投计划都会参与判定。计划按自己投放目标（ocpx_action_type 180/396/190）对应的那套阈值判；该目标没启用时，回退用已启用的口径（激活 > 注册 > 付费）判。"
+          >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {TARGETS.map((t) => (
                 <div
@@ -852,7 +866,8 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
           </Form.Item>
 
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            没启用的目标不参与扫描（例如只想管付费户，就关掉激活/注册）；表单、线索等其他目标一律不碰。
+            扫描始终覆盖全部账户：只开「激活」= 所有计划（含付费计划）都按激活数/激活成本考核。
+            每个计划优先用自己投放目标的那套阈值，没启用时回退到已启用口径；表单/线索等其他目标不参与。
           </Typography.Text>
 
           <Space direction="vertical" size={6}>
@@ -935,18 +950,11 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
               <Tag>扫描 计划 {preview.scanned.campaign} · 组 {preview.scanned.unit} · 创意 {preview.scanned.creative}</Tag>
               <Tag color={preview.candidates.length ? 'red' : 'green'}>命中 {preview.candidates.length}</Tag>
               <Tag>计划 {grouped.campaign} · 组 {grouped.unit} · 创意 {grouped.creative}</Tag>
-              {(() => {
-                const sk = preview.skippedByTarget;
-                const off = sk.activation + sk.register + sk.pay;
-                if (off === 0 && sk.other === 0) return null;
-                return (
-                  <Tooltip title="没启用的目标不参与判定；表单/线索等其他目标按设计一律不碰">
-                    <Tag>
-                      未参与 {off + sk.other}（未启用目标 {off} · 其他目标 {sk.other}）
-                    </Tag>
-                  </Tooltip>
-                );
-              })()}
+              {preview.skippedByTarget.other > 0 && (
+                <Tooltip title="表单/线索等不属于激活、注册、付费三条线的计划，按设计不参与判定">
+                  <Tag color="default">非三目标 {preview.skippedByTarget.other} 条未参与</Tag>
+                </Tooltip>
+              )}
               {preview.skippedReadOnly > 0 && (
                 <Tooltip title="代投白名单账户只读，不参与任何调整">
                   <Tag color="orange">跳过只读账户 {preview.skippedReadOnly}</Tag>

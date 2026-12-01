@@ -69,7 +69,10 @@ export interface OptimizeCandidate {
   /** 投放目标（other = 表单/线索等没有单独规则的目标，不参与优化） */
   target: OptimizeTarget | 'other';
   targetLabel: string;
-  /** 该目标对应的转化数（激活数 / 注册数 / 付费数） */
+  /** 实际用的考核口径（计划自身目标未启用时回退到已启用口径） */
+  judge: OptimizeTarget;
+  judgeLabel: string;
+  /** 该考核口径对应的转化数（激活数 / 注册数 / 付费数） */
   conv: number;
   charge: number;
   /** 单体成本（conv > 0 才有意义） */
@@ -130,6 +133,9 @@ const TARGET_LABEL: Record<OptimizeTarget | 'other', string> = {
  *   180 激活 / 396 注册 / 190 付费 / 191 首日 ROI / 739 7 日付费次数 / 395 订单支付
  * 其余（53 表单、348 有效线索、773 关键行为…）统一归 other，不参与任何规则。
  */
+/** 回退考核口径的优先级：激活 > 注册 > 付费 */
+const JUDGE_ORDER: OptimizeTarget[] = ['activation', 'register', 'pay'];
+
 function targetOfAction(code: unknown): OptimizeTarget | 'other' {
   const n = Number(code);
   if (n === 180) return 'activation';
@@ -497,24 +503,35 @@ export class OptimizeService {
      * 命中判定：消耗达标 + 该目标自己的转化数/成本。
      * 每个投放目标一套阈值 —— 付费成本天然比激活高，混在一起判会把付费计划全误杀。
      */
+    /**
+     * 命中判定。
+     * 「目标」是**考核口径**，不是扫描范围：所有账户的所有在投条目都会走到这里。
+     * 取规则的口径顺序：计划自己的投放目标（若启用）→ 否则退回已启用的口径（激活 > 注册 > 付费）。
+     * 这样「只开激活目标」= 全部计划都按激活数/激活成本考核，而不是只扫激活户。
+     */
     const decide = (
       m: { charge: number; activation: number; registerCount: number; payCount: number },
       target: OptimizeTarget | 'other',
-    ): { reason: OptimizeCandidate['reason']; text: string; conv: number } | null => {
+    ): {
+      reason: OptimizeCandidate['reason'];
+      text: string;
+      conv: number;
+      judge: OptimizeTarget;
+    } | null => {
       const c = Math.round(m.charge * 100) / 100;
       if (target === 'other') {
+        // 表单/线索等不在三个目标里的计划照旧不碰（它们的激活/付费数为 0，按激活口径判会全被误杀）
         skipped.other += 1;
         return null;
       }
-      const rule = rules.targets[target];
-      if (!rule.enabled) {
-        skipped[target] += 1;
-        return null;
-      }
-      const conv = convOfTarget(m, target);
-      const label = TARGET_LABEL[target];
+      const judge: OptimizeTarget = rules.targets[target].enabled
+        ? target
+        : JUDGE_ORDER.find((t) => rules.targets[t].enabled) ?? target;
+      const rule = rules.targets[judge];
+      const conv = convOfTarget(m, judge);
+      const label = TARGET_LABEL[judge];
       if (c >= rule.wasteChargeYuan && conv === 0) {
-        return { reason: 'waste', conv, text: `消耗 ¥${c.toFixed(2)} 仍无${label}（${label}数 0）` };
+        return { reason: 'waste', conv, judge, text: `消耗 ¥${c.toFixed(2)} 仍无${label}（${label}数 0）` };
       }
       if (c >= rule.highCostChargeYuan && conv >= rule.minConv) {
         const cost = c / conv;
@@ -522,6 +539,7 @@ export class OptimizeService {
           return {
             reason: 'highCost',
             conv,
+            judge,
             text: `${label}成本 ¥${cost.toFixed(2)}（¥${c.toFixed(2)} / ${conv}），高于 ¥${rule.maxCostYuan}`,
           };
         }
@@ -556,6 +574,8 @@ export class OptimizeService {
         putStatus: item.putStatus,
         target,
         targetLabel: TARGET_LABEL[target],
+        judge: hit.judge,
+        judgeLabel: TARGET_LABEL[hit.judge],
         charge: Math.round(m.charge * 100) / 100,
         conv: hit.conv,
         cost: hit.conv > 0 ? Math.round((m.charge / hit.conv) * 100) / 100 : 0,
