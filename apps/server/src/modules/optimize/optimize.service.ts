@@ -85,6 +85,24 @@ export interface OptimizeApplyResult {
   results: Array<{ advertiserId: string; level: OptimizeLevel; id: string; ok: boolean; message?: string }>;
 }
 
+/** 紧急暂停：扫描出来的「正在投放的计划」 */
+export interface EmergencyCampaign {
+  advertiserId: string;
+  accountName: string | null;
+  campaignId: string;
+  campaignName: string | null;
+  /** 命中巡检豁免名单（紧急暂停不看这个，但要在界面上标出来，避免误杀定时投放） */
+  exempt: boolean;
+}
+
+export interface EmergencyPreview {
+  rows: EmergencyCampaign[];
+  /** 代投只读账户被跳过（不参与任何调整） */
+  skippedReadOnly: number;
+  failures: Array<{ advertiserId: string; accountName: string | null; message: string }>;
+  tookMs: number;
+}
+
 const METRIC_LABEL: Record<OptimizeMetric, string> = {
   activation: '激活',
   conversion: '转化',
@@ -275,6 +293,60 @@ export class OptimizeService {
       failures,
       tookMs: Date.now() - startedAt,
     };
+  }
+
+  /* ---------------- 紧急暂停（计划层，扫在投计划） ---------------- */
+
+  /**
+   * 扫出范围内所有「正在投放」的计划（putStatus = 1）。
+   * 不看消耗、不看规则——紧急就是要立刻全停，所以只做「列出 + 标注」，不替用户过滤。
+   * 代投只读账户跳过（平台侧没写权限）；豁免名单只做标记，由用户在确认框里自己决定。
+   */
+  async emergencyPreview(advertiserIds: string[]): Promise<EmergencyPreview> {
+    const startedAt = Date.now();
+    const accounts = await this.prisma.oauthAccount.findMany({
+      where: advertiserIds.length ? { advertiserId: { in: advertiserIds } } : { status: 'ACTIVE' },
+      select: { advertiserId: true, accountName: true, readOnly: true, status: true },
+    });
+    const exempt = this.loadExempt();
+    const rows: EmergencyCampaign[] = [];
+    const failures: EmergencyPreview['failures'] = [];
+    let skippedReadOnly = 0;
+
+    await this.mapWithConcurrency(accounts, 4, async (acc) => {
+      if (acc.readOnly) {
+        skippedReadOnly += 1;
+        return;
+      }
+      try {
+        const campaigns = await this.manage.listStructure(acc.advertiserId, 'campaign');
+        for (const c of campaigns) {
+          if (c.putStatus !== 1) continue;
+          rows.push({
+            advertiserId: acc.advertiserId,
+            accountName: acc.accountName,
+            campaignId: c.id,
+            campaignName: c.name ?? null,
+            exempt: exempt.has(c.id),
+          });
+        }
+      } catch (e) {
+        failures.push({
+          advertiserId: acc.advertiserId,
+          accountName: acc.accountName,
+          message: (e as Error).message.slice(0, 200),
+        });
+      }
+    });
+
+    rows.sort((a, b) =>
+      a.advertiserId === b.advertiserId
+        ? String(a.campaignName ?? '').localeCompare(String(b.campaignName ?? ''))
+        : a.advertiserId.localeCompare(b.advertiserId),
+    );
+
+    this.logger.warn(`紧急暂停预览：${rows.length} 个在投计划（跳过只读 ${skippedReadOnly} 户）`);
+    return { rows, skippedReadOnly, failures, tookMs: Date.now() - startedAt };
   }
 
   /** 单账户扫描：结构（名称/状态/父级）+ 层级报表（消耗/转化） */

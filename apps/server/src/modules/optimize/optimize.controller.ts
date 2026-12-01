@@ -38,4 +38,10 @@ export class OptimizeController {
   apply(@Body() body: ApplyDto) {
     return this.optimize.apply(body?.items ?? []);
   }
+
+  /** 紧急暂停预览：列出范围内所有在投计划（计划层），只读扫描，不碰账户 */
+  @Post('emergency-preview')
+  emergencyPreview(@Body() body: PreviewDto) {
+    return this.optimize.emergencyPreview(body?.advertiserIds ?? []);
+  }
 }

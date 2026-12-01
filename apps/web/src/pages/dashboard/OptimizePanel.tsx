@@ -1,10 +1,11 @@
-import { SettingOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { PauseCircleOutlined, SettingOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import {
   Alert,
   App,
   Button,
   Checkbox,
   Form,
+  Input,
   InputNumber,
   Modal,
   Radio,
@@ -70,6 +71,21 @@ interface PreviewResult {
   tookMs: number;
 }
 
+interface EmergencyCampaign {
+  advertiserId: string;
+  accountName: string | null;
+  campaignId: string;
+  campaignName: string | null;
+  exempt: boolean;
+}
+
+interface EmergencyPreview {
+  rows: EmergencyCampaign[];
+  skippedReadOnly: number;
+  failures: Array<{ advertiserId: string; accountName: string | null; message: string }>;
+  tookMs: number;
+}
+
 const LEVEL_LABEL: Record<OptimizeLevel, string> = {
   campaign: '计划',
   unit: '广告组',
@@ -124,6 +140,15 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
   const [applying, setApplying] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [form] = Form.useForm<OptimizeRules>();
+
+  /* ---- 一键紧急暂停：扫清单 → 第一次确认（清单）→ 第二次确认（键入「暂停」）→ 下发 ---- */
+  const [emgScanning, setEmgScanning] = useState(false);
+  const [emgListOpen, setEmgListOpen] = useState(false);
+  const [emgConfirmOpen, setEmgConfirmOpen] = useState(false);
+  const [emgData, setEmgData] = useState<EmergencyPreview | null>(null);
+  const [emgChecked, setEmgChecked] = useState<string[]>([]);
+  const [emgText, setEmgText] = useState('');
+  const [emgApplying, setEmgApplying] = useState(false);
 
   /* 规则懒加载：首次点按钮时才取，避免进页面就多一个请求 */
   const ensureRules = useCallback(async (): Promise<OptimizeRules | null> => {
@@ -244,6 +269,78 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
     }
   };
 
+  /* ---------------- 一键紧急暂停（计划层） ---------------- */
+
+  const emgKey = (c: EmergencyCampaign) => `${c.advertiserId}-${c.campaignId}`;
+
+  /** 第 0 步：只读扫出范围内所有在投计划 */
+  const scanEmergency = async () => {
+    if (!advertiserIds.length) {
+      message.warning('当前范围没有可扫描的账户');
+      return;
+    }
+    setEmgScanning(true);
+    try {
+      const r = await api.post<EmergencyPreview>('/api/optimize/emergency-preview', { advertiserIds });
+      setEmgData(r);
+      setEmgChecked(r.rows.map(emgKey));
+      setEmgText('');
+      setEmgListOpen(true);
+    } catch (err) {
+      message.error(explainError(err));
+    } finally {
+      setEmgScanning(false);
+    }
+  };
+
+  const emgPicked = (emgData?.rows ?? []).filter((c) => emgChecked.includes(emgKey(c)));
+
+  /** 第二次确认通过后真正下发（计划层级暂停） */
+  const applyEmergency = async () => {
+    if (!emgPicked.length) return;
+    setEmgApplying(true);
+    try {
+      const r = await api.post<{
+        requested: number;
+        paused: number;
+        results: Array<{ advertiserId: string; level: OptimizeLevel; id: string; ok: boolean; message?: string }>;
+      }>('/api/optimize/apply', {
+        items: emgPicked.map((c) => ({ advertiserId: c.advertiserId, level: 'campaign' as const, id: c.campaignId })),
+      });
+      const nameOf = new Map(emgPicked.map((c) => [`${c.advertiserId}-${c.campaignId}`, c]));
+      const fails = r.results.filter((x) => !x.ok);
+      setEmgConfirmOpen(false);
+      setEmgListOpen(false);
+      setEmgText('');
+      if (fails.length === 0) {
+        message.success(`已暂停 ${r.paused} 个计划`);
+      } else {
+        modal.warning({
+          title: `已暂停 ${r.paused} 个，${fails.length} 个失败`,
+          width: 560,
+          content: (
+            <div style={{ maxHeight: 260, overflow: 'auto', fontSize: 13, lineHeight: 1.7 }}>
+              {fails.slice(0, 20).map((f) => {
+                const c = nameOf.get(`${f.advertiserId}-${f.id}`);
+                return (
+                  <div key={`${f.advertiserId}-${f.id}`}>
+                    {c?.accountName ?? f.advertiserId} · {c?.campaignName ?? f.id}：{f.message ?? '失败'}
+                  </div>
+                );
+              })}
+              {fails.length > 20 && <div>… 等共 {fails.length} 个</div>}
+            </div>
+          ),
+        });
+      }
+      onDone();
+    } catch (err) {
+      message.error(explainError(err));
+    } finally {
+      setEmgApplying(false);
+    }
+  };
+
   const columns: ColumnsType<OptimizeCandidate> = useMemo(
     () => [
       {
@@ -338,6 +435,49 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
     };
   }, [preview]);
 
+  const emgColumns: ColumnsType<EmergencyCampaign> = useMemo(
+    () => [
+      {
+        title: '账户',
+        dataIndex: 'advertiserId',
+        width: 180,
+        render: (_: string, r) => (
+          <div style={{ lineHeight: 1.35 }}>
+            <div>{r.accountName ?? r.advertiserId}</div>
+            <div style={{ fontSize: 11, color: '#8c8c8c' }}>{r.advertiserId}</div>
+          </div>
+        ),
+      },
+      {
+        title: '计划',
+        dataIndex: 'campaignName',
+        ellipsis: true,
+        render: (v: string | null, r) => (
+          <div style={{ lineHeight: 1.35 }}>
+            <div>{v ?? '(未命名计划)'}</div>
+            <div style={{ fontSize: 11, color: '#8c8c8c' }}>{r.campaignId}</div>
+          </div>
+        ),
+      },
+      {
+        title: '标记',
+        key: 'flag',
+        width: 110,
+        render: (_, r) =>
+          r.exempt ? (
+            <Tooltip title="巡检豁免名单里的计划（如定时投放）。紧急暂停不看这个名单，勾了照样会停">
+              <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                豁免名单
+              </Tag>
+            </Tooltip>
+          ) : (
+            <span style={{ color: '#8c8c8c', fontSize: 12 }}>—</span>
+          ),
+      },
+    ],
+    [],
+  );
+
   return (
     <>
       <Space size={6}>
@@ -353,10 +493,164 @@ export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
             一键优化
           </Button>
         </Tooltip>
+        <Tooltip title="把当前范围内所有「投放中」的计划立刻停投（计划层级暂停，其下组/创意一起停）。需要确认两次才执行">
+          <Button
+            size="small"
+            danger
+            icon={<PauseCircleOutlined />}
+            loading={emgScanning}
+            onClick={() => void scanEmergency()}
+          >
+            一键紧急暂停
+          </Button>
+        </Tooltip>
         <Tooltip title="优化条件配置（空耗阈值 / 成本上限 / 层级 / 数据区间）">
           <Button size="small" icon={<SettingOutlined />} onClick={() => void openConfig()} />
         </Tooltip>
       </Space>
+
+      {/* ---------------- 紧急暂停 · 第 1 步：清单确认 ---------------- */}
+      <Modal
+        open={emgListOpen}
+        title="一键紧急暂停 · 第 1 步 / 共 2 步：确认要停的计划"
+        width={820}
+        onCancel={() => setEmgListOpen(false)}
+        footer={
+          <Space>
+            <span style={{ fontSize: 12, color: '#8c8c8c' }}>
+              已选 {emgChecked.length} / {emgData?.rows.length ?? 0} 个计划
+            </span>
+            <Button onClick={() => setEmgListOpen(false)}>取消</Button>
+            <Button
+              danger
+              type="primary"
+              disabled={emgPicked.length === 0}
+              onClick={() => {
+                setEmgText('');
+                setEmgConfirmOpen(true);
+              }}
+            >
+              下一步（{emgPicked.length}）→
+            </Button>
+          </Space>
+        }
+      >
+        {emgData && (
+          <>
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 10 }}
+              message={`即将暂停 ${emgPicked.length} 个正在投放的计划`}
+              description={
+                <span style={{ fontSize: 12 }}>
+                  按<b>计划层级</b>暂停：计划一停，其下所有广告组和创意同时停投，立即断量。
+                  这是计划列表口径（不看消耗、不看优化规则），代投只读账户已跳过。
+                </span>
+              }
+            />
+
+            <Space size={6} wrap style={{ marginBottom: 8 }}>
+              <Tag>扫描范围 {advertiserIds.length} 个账户</Tag>
+              <Tag color={emgData.rows.length ? 'red' : 'green'}>在投计划 {emgData.rows.length}</Tag>
+              {emgData.rows.some((r) => r.exempt) && (
+                <Tag color="orange">其中豁免名单 {emgData.rows.filter((r) => r.exempt).length}</Tag>
+              )}
+              {emgData.skippedReadOnly > 0 && <Tag color="orange">跳过只读账户 {emgData.skippedReadOnly}</Tag>}
+              <span style={{ fontSize: 12, color: '#8c8c8c' }}>耗时 {(emgData.tookMs / 1000).toFixed(1)}s</span>
+            </Space>
+
+            {emgData.failures.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 8 }}
+                message={`${emgData.failures.length} 个账户没扫成功（这些账户的计划不在清单里，可能仍在投放）`}
+                description={
+                  <span style={{ fontSize: 12 }}>
+                    {emgData.failures
+                      .slice(0, 4)
+                      .map((f) => `${f.accountName ?? f.advertiserId}：${f.message}`)
+                      .join('；')}
+                    {emgData.failures.length > 4 ? ' …' : ''}
+                  </span>
+                }
+              />
+            )}
+
+            {emgData.rows.length === 0 ? (
+              <Alert type="success" showIcon message="当前范围内没有正在投放的计划（可能已经全部停投）" />
+            ) : (
+              <Table<EmergencyCampaign>
+                rowKey={emgKey}
+                size="small"
+                columns={emgColumns}
+                dataSource={emgData.rows}
+                pagination={emgData.rows.length > 10 ? { pageSize: 10, size: 'small' } : false}
+                scroll={{ y: 320 }}
+                rowSelection={{
+                  selectedRowKeys: emgChecked,
+                  onChange: (keys) => setEmgChecked(keys as string[]),
+                  preserveSelectedRowKeys: true,
+                }}
+                footer={() => (
+                  <Space size={8} style={{ fontSize: 12 }}>
+                    <Typography.Link onClick={() => setEmgChecked(emgData.rows.map(emgKey))}>全选</Typography.Link>
+                    <Typography.Link onClick={() => setEmgChecked([])}>清空</Typography.Link>
+                    <span style={{ color: '#8c8c8c' }}>默认全选；取消勾选即保留该计划继续投放。</span>
+                  </Space>
+                )}
+              />
+            )}
+          </>
+        )}
+      </Modal>
+
+      {/* ---------------- 紧急暂停 · 第 2 步：键入确认 ---------------- */}
+      <Modal
+        open={emgConfirmOpen}
+        title="一键紧急暂停 · 第 2 步 / 共 2 步：二次确认"
+        width={520}
+        onCancel={() => setEmgConfirmOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setEmgConfirmOpen(false)}>返回上一步</Button>
+            <Button
+              danger
+              type="primary"
+              loading={emgApplying}
+              disabled={emgText.trim() !== '暂停'}
+              onClick={() => void applyEmergency()}
+            >
+              我确认，立即暂停 {emgPicked.length} 个计划
+            </Button>
+          </Space>
+        }
+      >
+        <Alert
+          type="error"
+          showIcon
+          message={`将立即暂停 ${emgPicked.length} 个计划，影响 ${new Set(emgPicked.map((c) => c.advertiserId)).size} 个账户`}
+          description={
+            <span style={{ fontSize: 12 }}>
+              计划层级暂停，其下广告组与创意同时停投，正在跑的曝光/点击会马上断掉。
+              暂停不删除，随时可在看板或平台重新开启。
+            </span>
+          }
+        />
+        <div style={{ marginTop: 14, fontSize: 13 }}>
+          请在下面输入 <b>暂停</b> 两个字以确认：
+        </div>
+        <Input
+          style={{ marginTop: 6 }}
+          value={emgText}
+          placeholder="暂停"
+          onChange={(e) => setEmgText(e.target.value)}
+          onPressEnter={() => {
+            if (emgText.trim() === '暂停') void applyEmergency();
+          }}
+        />
+      </Modal>
 
       {/* ---------------- 点击后先确认，再扫描 ---------------- */}
       <Modal
