@@ -16,6 +16,7 @@ import type { AccountSummary } from '@wkbd/shared';
 import { useBoardTable } from '../components/BoardTable';
 import { quickPresets } from '../components/QuickRanges';
 import { AccountDrawer } from './dashboard/AccountDrawer';
+import { OptimizeButtons } from './dashboard/OptimizePanel';
 import { buildCampaignColumns, buildCreativeColumns, buildUnitColumns, type HierColumnOpts } from './dashboard/hierColumns';
 import { hierRowKey, hierRowMatches, useHierarchy, type DetailLevel, type HierRow } from './dashboard/useHierarchy';
 
@@ -559,6 +560,14 @@ export default function DashboardPage() {
       (a) => (a.accountName ?? '').toLowerCase().includes(keywordTrim) || a.advertiserId.includes(keywordTrim),
     );
   }, [result, keywordTrim]);
+
+  /** 一键优化的扫描范围：账户勾选优先（看板上的多选），未勾则用当前筛选后的全部账户 */
+  const optimizeScope = useMemo(() => {
+    const rows = selAccounts.length
+      ? filteredAccounts.filter((a) => selAccounts.includes(a.advertiserId))
+      : filteredAccounts;
+    return rows.map((a) => a.advertiserId);
+  }, [filteredAccounts, selAccounts]);
 
   /* —— 组 / 创意层级明细 ——
    * 平台只提供单账户的组/创意接口，这里按账户扇出后平铺成一张表；
@@ -1296,23 +1305,37 @@ export default function DashboardPage() {
           <Card
             size="small"
             title={
-              <span>
-                {detailLevel === 'account'
-                  ? `账户明细（${
-                      keywordTrim ? `${filteredAccounts.length} / ${result.accounts.length}` : result.accounts.length
-                    } 个）`
-                  : detailLevel === 'campaign'
-                    ? `计划明细（${campaignRows.length} 个计划 · ${hierAccounts.length} 个账户）`
-                    : detailLevel === 'unit'
-                      ? `广告组明细（${unitRows.length} 个组 · ${hierAccounts.length} 个账户）`
-                      : `创意明细（${creativeRows.length} 个创意 · ${hierAccounts.length} 个账户）`}
-                <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
-                  {' '}
+              <Space size={10} align="center" wrap>
+                <OptimizeButtons
+                  advertiserIds={optimizeScope}
+                  scopeHint={
+                    selAccounts.length
+                      ? `扫描已勾选的 ${optimizeScope.length} 个账户（账户表勾选）`
+                      : `扫描当前筛选后的 ${optimizeScope.length} 个账户（未勾选 = 全部）`
+                  }
+                  onDone={() => {
+                    void fetchData(paramKey);
+                    if (detailLevel !== 'account') hier.reload();
+                  }}
+                />
+                <span>
                   {detailLevel === 'account'
-                    ? '—— 点击账户名进入该账户调整；勾选左侧方框只筛选「计划/广告组/创意」视图的账户范围（不勾 = 全部，不影响上方数据）'
-                    : `—— 指标为 ${hierStart} ~ ${hierEnd} 合计；点账户名进入下钻调整`}
-                </Typography.Text>
-              </span>
+                    ? `账户明细（${
+                        keywordTrim ? `${filteredAccounts.length} / ${result.accounts.length}` : result.accounts.length
+                      } 个）`
+                    : detailLevel === 'campaign'
+                      ? `计划明细（${campaignRows.length} 个计划 · ${hierAccounts.length} 个账户）`
+                      : detailLevel === 'unit'
+                        ? `广告组明细（${unitRows.length} 个组 · ${hierAccounts.length} 个账户）`
+                        : `创意明细（${creativeRows.length} 个创意 · ${hierAccounts.length} 个账户）`}
+                  <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
+                    {' '}
+                    {detailLevel === 'account'
+                      ? '—— 点击账户名进入该账户调整；勾选左侧方框只筛选「计划/广告组/创意」视图的账户范围（不勾 = 全部，不影响上方数据）'
+                      : `—— 指标为 ${hierStart} ~ ${hierEnd} 合计；点账户名进入下钻调整`}
+                  </Typography.Text>
+                </span>
+              </Space>
             }
             extra={
               <Space size={8} wrap>

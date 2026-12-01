@@ -1,0 +1,565 @@
+import { SettingOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import {
+  Alert,
+  App,
+  Button,
+  Checkbox,
+  Form,
+  InputNumber,
+  Modal,
+  Radio,
+  Segmented,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { useCallback, useMemo, useState } from 'react';
+import { api, explainError } from '../../api/client';
+
+/* --------------------------------------------------------------------------
+ * 一键优化：按规则把「空耗 / 成本过高」的计划、组（可选创意）一次性暂停
+ *
+ * 与「批量暂停」的区别：那个是你自己勾，这个是先把候选按报表算出来，
+ * 你看清单确认后再关。规则落盘在服务端（<DATA_DIR>/optimize-rules.json），
+ * 换浏览器/换设备不用重配。
+ * ------------------------------------------------------------------------ */
+
+export type OptimizeLevel = 'campaign' | 'unit' | 'creative';
+export type OptimizeMetric = 'activation' | 'conversion' | 'pay';
+
+export interface OptimizeRules {
+  levels: { campaign: boolean; unit: boolean; creative: boolean };
+  days: 1 | 3 | 7;
+  metric: OptimizeMetric;
+  waste: { enabled: boolean; chargeYuan: number };
+  highCost: { enabled: boolean; chargeYuan: number; maxCostYuan: number; minConv: number };
+  onlyRunning: boolean;
+  respectExempt: boolean;
+}
+
+interface OptimizeCandidate {
+  advertiserId: string;
+  accountName: string | null;
+  level: OptimizeLevel;
+  id: string;
+  name: string | null;
+  campaignId: string | null;
+  campaignName: string | null;
+  unitId: string | null;
+  putStatus: number;
+  charge: number;
+  conv: number;
+  cost: number;
+  reason: 'waste' | 'highCost';
+  reasonText: string;
+}
+
+interface PreviewResult {
+  rules: OptimizeRules;
+  startDate: string;
+  endDate: string;
+  metricLabel: string;
+  candidates: OptimizeCandidate[];
+  scanned: Record<OptimizeLevel, number>;
+  skippedReadOnly: number;
+  failures: Array<{ advertiserId: string; accountName: string | null; message: string }>;
+  tookMs: number;
+}
+
+const LEVEL_LABEL: Record<OptimizeLevel, string> = {
+  campaign: '计划',
+  unit: '广告组',
+  creative: '创意',
+};
+
+const LEVEL_COLOR: Record<OptimizeLevel, string> = {
+  campaign: 'geekblue',
+  unit: 'cyan',
+  creative: 'purple',
+};
+
+const keyOf = (c: OptimizeCandidate) => `${c.advertiserId}-${c.level}-${c.id}`;
+
+const money = (v: number) => `¥${v.toFixed(2)}`;
+
+interface Props {
+  /** 扫描范围（账户勾选优先，未勾则用当前筛选后的全部账户） */
+  advertiserIds: string[];
+  scopeHint: string;
+  /** 执行成功后通知外部刷新看板 */
+  onDone: () => void;
+}
+
+export function OptimizeButtons({ advertiserIds, scopeHint, onDone }: Props) {
+  const { message, modal } = App.useApp();
+
+  const [rules, setRules] = useState<OptimizeRules | null>(null);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [preview, setPreview] = useState<PreviewResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [form] = Form.useForm<OptimizeRules>();
+
+  /* 规则懒加载：首次点按钮时才取，避免进页面就多一个请求 */
+  const ensureRules = useCallback(async (): Promise<OptimizeRules | null> => {
+    if (rules) return rules;
+    try {
+      const r = await api.get<OptimizeRules>('/api/optimize/rules');
+      setRules(r);
+      return r;
+    } catch (err) {
+      message.error(explainError(err));
+      return null;
+    }
+  }, [rules, message]);
+
+  const openConfig = async () => {
+    const r = await ensureRules();
+    if (!r) return;
+    setConfigOpen(true);
+  };
+
+  const runPreview = useCallback(
+    async (useRules?: OptimizeRules) => {
+      setLoading(true);
+      try {
+        const r = await api.post<PreviewResult>('/api/optimize/preview', {
+          advertiserIds,
+          rules: useRules,
+        });
+        setPreview(r);
+        setRules(r.rules);
+        setSelected(r.candidates.map(keyOf));
+        setPreviewOpen(true);
+      } catch (err) {
+        message.error(explainError(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [advertiserIds, message],
+  );
+
+  const onClickOptimize = async () => {
+    const r = await ensureRules();
+    if (!r) return;
+    await runPreview();
+  };
+
+  const saveConfig = async (thenPreview: boolean) => {
+    let values: OptimizeRules;
+    try {
+      values = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSaving(true);
+    try {
+      const saved = await api.post<OptimizeRules>('/api/optimize/rules', values);
+      setRules(saved);
+      setConfigOpen(false);
+      message.success('优化条件已保存');
+      if (thenPreview) await runPreview(saved);
+    } catch (err) {
+      message.error(explainError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const apply = async () => {
+    if (!preview) return;
+    const picked = preview.candidates.filter((c) => selected.includes(keyOf(c)));
+    if (!picked.length) {
+      message.info('没有勾选任何条目');
+      return;
+    }
+    setApplying(true);
+    try {
+      const r = await api.post<{
+        requested: number;
+        paused: number;
+        results: Array<{ advertiserId: string; level: OptimizeLevel; id: string; ok: boolean; message?: string }>;
+      }>('/api/optimize/apply', {
+        items: picked.map((c) => ({ advertiserId: c.advertiserId, level: c.level, id: c.id })),
+      });
+      const fails = r.results.filter((x) => !x.ok);
+      if (fails.length === 0) {
+        message.success(`已暂停 ${r.paused} 个${r.paused === picked.length ? '' : '（部分）'}条目`);
+      } else {
+        modal.warning({
+          title: `已暂停 ${r.paused} 个，${fails.length} 个失败`,
+          width: 560,
+          content: (
+            <div style={{ maxHeight: 260, overflow: 'auto', fontSize: 13, lineHeight: 1.7 }}>
+              {fails.slice(0, 20).map((f) => (
+                <div key={`${f.advertiserId}-${f.level}-${f.id}`}>
+                  {f.advertiserId} · {LEVEL_LABEL[f.level]} {f.id}：{f.message ?? '失败'}
+                </div>
+              ))}
+              {fails.length > 20 && <div>… 等共 {fails.length} 个</div>}
+            </div>
+          ),
+        });
+      }
+      setPreviewOpen(false);
+      setPreview(null);
+      onDone();
+    } catch (err) {
+      message.error(explainError(err));
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const columns: ColumnsType<OptimizeCandidate> = useMemo(
+    () => [
+      {
+        title: '层级',
+        dataIndex: 'level',
+        width: 78,
+        render: (lv: OptimizeLevel) => (
+          <Tag color={LEVEL_COLOR[lv]} style={{ marginInlineEnd: 0 }}>
+            {LEVEL_LABEL[lv]}
+          </Tag>
+        ),
+      },
+      {
+        title: '账户',
+        dataIndex: 'advertiserId',
+        width: 168,
+        render: (_: string, r) => (
+          <div style={{ lineHeight: 1.35 }}>
+            <div>{r.accountName ?? r.advertiserId}</div>
+            <div style={{ fontSize: 11, color: '#8c8c8c' }}>{r.advertiserId}</div>
+          </div>
+        ),
+      },
+      {
+        title: '名称',
+        dataIndex: 'name',
+        ellipsis: true,
+        render: (v: string | null, r) => (
+          <div style={{ lineHeight: 1.35 }}>
+            <div>{v ?? '(未命名)'}</div>
+            {r.level !== 'campaign' && r.campaignName && (
+              <div style={{ fontSize: 11, color: '#8c8c8c' }}>计划：{r.campaignName}</div>
+            )}
+          </div>
+        ),
+      },
+      {
+        title: '消耗',
+        dataIndex: 'charge',
+        width: 96,
+        align: 'right',
+        render: (v: number) => money(v),
+        sorter: (a, b) => a.charge - b.charge,
+      },
+      {
+        title: '转化',
+        dataIndex: 'conv',
+        width: 92,
+        align: 'right',
+        render: (v: number, r) => (
+          <Space size={2}>
+            {r.conv === 0 ? <span style={{ color: '#cf1322' }}>0</span> : v}
+            {r.conv > 0 && r.conv < 3 && (
+              <Tooltip title="样本很少，建议再看一天，或把「转化数 ≥」调高">
+                <Tag style={{ marginInlineEnd: 0 }}>样本少</Tag>
+              </Tooltip>
+            )}
+          </Space>
+        ),
+      },
+      {
+        title: '成本',
+        dataIndex: 'cost',
+        width: 92,
+        align: 'right',
+        render: (v: number, r) => (r.conv > 0 ? money(v) : '—'),
+      },
+      {
+        title: '命中原因',
+        dataIndex: 'reasonText',
+        width: 300,
+        render: (v: string, r) => (
+          <Space size={4}>
+            <Tag color={r.reason === 'waste' ? 'orange' : 'red'} style={{ marginInlineEnd: 0 }}>
+              {r.reason === 'waste' ? '空耗' : '成本过高'}
+            </Tag>
+            <span style={{ fontSize: 12 }}>{v}</span>
+          </Space>
+        ),
+      },
+    ],
+    [],
+  );
+
+  const grouped = useMemo(() => {
+    const c = preview?.candidates ?? [];
+    const byLevel = (lv: OptimizeLevel) => c.filter((x) => x.level === lv).length;
+    return {
+      campaign: byLevel('campaign'),
+      unit: byLevel('unit'),
+      creative: byLevel('creative'),
+    };
+  }, [preview]);
+
+  return (
+    <>
+      <Space size={6}>
+        <Tooltip title="按「空耗 / 成本过高」规则扫一遍在投的计划、组、创意，列清单确认后暂停">
+          <Button
+            size="small"
+            type="primary"
+            ghost
+            icon={<ThunderboltOutlined />}
+            loading={loading}
+            onClick={() => void onClickOptimize()}
+          >
+            一键优化
+          </Button>
+        </Tooltip>
+        <Tooltip title="优化条件配置（空耗阈值 / 成本上限 / 层级 / 数据区间）">
+          <Button size="small" icon={<SettingOutlined />} onClick={() => void openConfig()} />
+        </Tooltip>
+      </Space>
+
+      {/* ---------------- 配置 ---------------- */}
+      <Modal
+        open={configOpen}
+        title="一键优化 · 条件配置"
+        width={620}
+        onCancel={() => setConfigOpen(false)}
+        afterOpenChange={(o) => {
+          // 打开后再回填：destroyOnClose 下提前 setFieldsValue 会落在未挂载的表单上
+          if (o && rules) form.setFieldsValue(rules);
+        }}
+        footer={
+          <Space>
+            <Button onClick={() => setConfigOpen(false)}>取消</Button>
+            <Button loading={saving} onClick={() => void saveConfig(false)}>
+              仅保存
+            </Button>
+            <Button type="primary" loading={saving} onClick={() => void saveConfig(true)}>
+              保存并预览
+            </Button>
+          </Space>
+        }
+        destroyOnClose
+      >
+        <Form form={form} layout="vertical" size="small" initialValues={rules ?? undefined}>
+          <Form.Item label="数据区间" name="days" tooltip="消耗与转化按区间累加；今天 = 实时数据（含当天未结束的部分）">
+            <Segmented
+              options={[
+                { label: '今天', value: 1 },
+                { label: '近 3 天', value: 3 },
+                { label: '近 7 天', value: 7 },
+              ]}
+            />
+          </Form.Item>
+
+          <Form.Item label="转化口径" name="metric" tooltip="「空耗」= 该口径为 0；「成本过高」= 消耗 ÷ 该口径 ≥ 阈值">
+            <Radio.Group optionType="button" buttonStyle="solid">
+              <Radio.Button value="activation">激活</Radio.Button>
+              <Radio.Button value="conversion">转化数</Radio.Button>
+              <Radio.Button value="pay">付费次数</Radio.Button>
+            </Radio.Group>
+          </Form.Item>
+
+          <Form.Item
+            label="优化层级"
+            name="levels"
+            tooltip="计划暂停后其下组/创意自然停投；创意层颗粒度最细但扫描最慢"
+            getValueProps={(v?: { campaign?: boolean; unit?: boolean; creative?: boolean }) => ({
+              value: v ? (['campaign', 'unit', 'creative'] as const).filter((k) => v[k]) : [],
+            })}
+            normalize={(arr: string[]) => ({
+              campaign: arr.includes('campaign'),
+              unit: arr.includes('unit'),
+              creative: arr.includes('creative'),
+            })}
+          >
+            <Checkbox.Group
+              options={[
+                { label: '计划', value: 'campaign' },
+                { label: '广告组', value: 'unit' },
+                { label: '创意', value: 'creative' },
+              ]}
+            />
+          </Form.Item>
+
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            规则一：空耗
+          </Typography.Text>
+          <Space align="baseline" style={{ display: 'flex', margin: '6px 0 14px' }} size={8} wrap>
+            <Form.Item name={['waste', 'enabled']} valuePropName="checked" noStyle>
+              <Switch size="small" />
+            </Form.Item>
+            <span style={{ fontSize: 13 }}>消耗 ≥</span>
+            <Form.Item name={['waste', 'chargeYuan']} noStyle>
+              <InputNumber min={0} step={10} style={{ width: 96 }} addonAfter="元" />
+            </Form.Item>
+            <span style={{ fontSize: 13 }}>且转化数为 0 → 暂停</span>
+          </Space>
+
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            规则二：成本过高
+          </Typography.Text>
+          <Space align="baseline" style={{ display: 'flex', margin: '6px 0 14px' }} size={8} wrap>
+            <Form.Item name={['highCost', 'enabled']} valuePropName="checked" noStyle>
+              <Switch size="small" />
+            </Form.Item>
+            <span style={{ fontSize: 13 }}>消耗 ≥</span>
+            <Form.Item name={['highCost', 'chargeYuan']} noStyle>
+              <InputNumber min={0} step={10} style={{ width: 96 }} addonAfter="元" />
+            </Form.Item>
+            <span style={{ fontSize: 13 }}>且转化数 ≥</span>
+            <Form.Item name={['highCost', 'minConv']} noStyle>
+              <InputNumber min={1} step={1} style={{ width: 70 }} addonAfter="个" />
+            </Form.Item>
+            <span style={{ fontSize: 13 }}>且单体成本 ≥</span>
+            <Form.Item name={['highCost', 'maxCostYuan']} noStyle>
+              <InputNumber min={0} step={1} style={{ width: 90 }} addonAfter="元" />
+            </Form.Item>
+            <span style={{ fontSize: 13 }}>→ 暂停</span>
+          </Space>
+
+          <Space direction="vertical" size={6}>
+            <Space size={8}>
+              <Form.Item name="onlyRunning" valuePropName="checked" noStyle>
+                <Switch size="small" />
+              </Form.Item>
+              <span style={{ fontSize: 13 }}>只处理投放中的（已暂停/已删除/计划已停的不碰）</span>
+            </Space>
+            <Space size={8}>
+              <Form.Item name="respectExempt" valuePropName="checked" noStyle>
+                <Switch size="small" />
+              </Form.Item>
+              <span style={{ fontSize: 13 }}>跳过「豁免名单」里的计划（.runtime/pause-exempt.json）</span>
+            </Space>
+          </Space>
+
+          <Alert
+            style={{ marginTop: 14 }}
+            type="info"
+            showIcon
+            message="扫描范围"
+            description={
+              <span style={{ fontSize: 12 }}>
+                {scopeHint}。只看得到「投放中」的条目，因此未投放的不会出现在清单里；关闭后可在看板或平台重新开启。
+              </span>
+            }
+          />
+        </Form>
+      </Modal>
+
+      {/* ---------------- 预览清单 ---------------- */}
+      <Modal
+        open={previewOpen}
+        title="一键优化 · 待暂停清单"
+        width={1080}
+        onCancel={() => setPreviewOpen(false)}
+        footer={
+          <Space>
+            <span style={{ fontSize: 12, color: '#8c8c8c' }}>
+              已勾选 {selected.length} / {preview?.candidates.length ?? 0} 条
+            </span>
+            <Button onClick={() => setPreviewOpen(false)}>取消</Button>
+            <Button
+              type="primary"
+              danger
+              loading={applying}
+              disabled={selected.length === 0}
+              onClick={() => {
+                modal.confirm({
+                  title: `确认暂停选中的 ${selected.length} 个条目？`,
+                  content: '暂停后立即停止消耗，可在看板或平台重新开启；不会删除任何计划/组/创意。',
+                  okText: '确认暂停',
+                  okButtonProps: { danger: true },
+                  cancelText: '再看看',
+                  onOk: () => apply(),
+                });
+              }}
+            >
+              暂停选中（{selected.length}）
+            </Button>
+          </Space>
+        }
+      >
+        {preview && (
+          <>
+            <Space size={6} wrap style={{ marginBottom: 8 }}>
+              <Tag>区间 {preview.startDate} ~ {preview.endDate}</Tag>
+              <Tag>口径 {preview.metricLabel}</Tag>
+              <Tag>扫描 计划 {preview.scanned.campaign} · 组 {preview.scanned.unit} · 创意 {preview.scanned.creative}</Tag>
+              <Tag color={preview.candidates.length ? 'red' : 'green'}>命中 {preview.candidates.length}</Tag>
+              <Tag>计划 {grouped.campaign} · 组 {grouped.unit} · 创意 {grouped.creative}</Tag>
+              {preview.skippedReadOnly > 0 && (
+                <Tooltip title="代投白名单账户只读，不参与任何调整">
+                  <Tag color="orange">跳过只读账户 {preview.skippedReadOnly}</Tag>
+                </Tooltip>
+              )}
+              <span style={{ fontSize: 12, color: '#8c8c8c' }}>耗时 {(preview.tookMs / 1000).toFixed(1)}s</span>
+            </Space>
+
+            {preview.failures.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 8 }}
+                message={`${preview.failures.length} 个账户没扫成功`}
+                description={
+                  <span style={{ fontSize: 12 }}>
+                    {preview.failures.slice(0, 4).map((f) => `${f.accountName ?? f.advertiserId}：${f.message}`).join('；')}
+                    {preview.failures.length > 4 ? ' …' : ''}
+                  </span>
+                }
+              />
+            )}
+
+            {preview.candidates.length === 0 ? (
+              <Alert
+                type="success"
+                showIcon
+                message="当前规则下没有需要暂停的条目"
+                description="可能是消耗还没到阈值，或者命中的已经在之前被暂停了。可以先放宽阈值/调整数据区间再试。"
+              />
+            ) : (
+              <Table<OptimizeCandidate>
+                rowKey={keyOf}
+                size="small"
+                columns={columns}
+                dataSource={preview.candidates}
+                pagination={false}
+                scroll={{ y: 420, x: 940 }}
+                rowSelection={{
+                  selectedRowKeys: selected,
+                  onChange: (keys) => setSelected(keys as string[]),
+                  preserveSelectedRowKeys: true,
+                }}
+                footer={() => (
+                  <Space size={8} style={{ fontSize: 12 }}>
+                    <Typography.Link onClick={() => setSelected(preview.candidates.map(keyOf))}>全选</Typography.Link>
+                    <Typography.Link onClick={() => setSelected([])}>清空</Typography.Link>
+                    <span style={{ color: '#8c8c8c' }}>
+                      默认全选；取消勾选即保留该条继续投放。暂停为批量接口，逐条回报结果。
+                    </span>
+                  </Space>
+                )}
+              />
+            )}
+          </>
+        )}
+      </Modal>
+    </>
+  );
+}
